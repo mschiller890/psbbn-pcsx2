@@ -1,64 +1,76 @@
 # PSBBN on PCSX2
 
-Run Sony's PlayStation Broadband Navigator (**PSBBN**) on a PC using [PCSX2](https://pcsx2.net/) and [WhiteRhino](https://github.com/Arawn-Davies/whiterhino), with a raw PS2 HDD image instead of a physical console and drive.
+Run Sony's PlayStation Broadband Navigator (**PSBBN**) on a PC using [PCSX2](https://pcsx2.net/), [WhiteRhino](https://github.com/Arawn-Davies/whiterhino) and a raw PS2 HDD image.
 
-This project is built on [CosmicScale's PSBBN Definitive Project](https://github.com/CosmicScale/PSBBN-Definitive-Project). It keeps the existing installer and adds everything needed to install and boot PSBBN and HOSDMenu from a PCSX2 HDD image.
+Based on [PSBBN Definitive Project](https://github.com/CosmicScale/PSBBN-Definitive-Project), with additional PCSX2 integration, installer changes and patches for WhiteRhino.
+
+<img width="1920" height="1200" alt="image" src="https://github.com/user-attachments/assets/dbef1fd4-c214-4634-a18f-68174bef9dd4" />
 
 ## Status
 
-- **PSBBN** boots and runs in **WhiteRhino** with the EE interpreter and the included patches, reaching ~60 FPS instead of the interpreter's original ~15 FPS.
-- **HOSDMenu** runs in **stock PCSX2 2.8.2**.
-- Stock PCSX2 cannot boot PSBBN because it lacks the full EE TLB/MMU emulation that PSBBN's Linux kernel needs, and PCSX2's BIOS boot does not execute the OSDMenu MBR from the HDD. Both are handled here by booting the installed ELFs directly.
-- PSBBN's menus, online channels, media playback, and suspend/resume have not been exhaustively tested under emulation.
-- Physical PS2 installation workflows are unchanged.
+| Component | Status |
+|---|---|
+| PSBBN (WhiteRhino) | Working, ~60 FPS |
+| HOSDMenu (PCSX2 2.8.2) | Working |
+| PSBBN (stock PCSX2) | Unsupported |
+| Physical PS2 installation | Unchanged |
+
+> [!NOTE]
+> PSBBN requires WhiteRhino's EE interpreter and additional TLB/MMU support. Stock PCSX2 currently doesn't provide everything its Linux kernel needs.
 
 ## Requirements
 
-- **Linux x86_64** with `sudo`, loop-device support, and the dependencies used by PSBBN Definitive Project (the installer can install missing packages via its Setup script).
-- **PCSX2 2.8.2** for HOSDMenu.
-- **WhiteRhino** (`whiterhino` branch) with the patches in this repository for PSBBN.
-- A PS2 BIOS dump from a console you own.
-- Disk space for a **32 GiB sparse HDD image**. The file is sparse, so it only uses space as data is written.
-- Tested on Ubuntu 26.10 x86_64 with PCSX2 2.8.2 and a locally built WhiteRhino.
+- Linux x86_64
+- PCSX2 2.8.2
+- Patched WhiteRhino (`whiterhino` branch)
+- PS2 BIOS dump
+- `sudo` and loop-device support
+- Dependencies from PSBBN Definitive Project
 
-## 1. Build WhiteRhino with the patches
+Tested on Ubuntu 26.10 x86_64.
 
-PSBBN needs a WhiteRhino build containing these patches:
+## Installation
 
-- [`patches/whiterhino-dev9-large-dma.patch`](patches/whiterhino-dev9-large-dma.patch) fixes the DEV9 large-DMA FIFO so ATA transfers larger than the 8 KB SPEED FIFO complete instead of stalling during boot.
-- [`patches/whiterhino-ee-interpreter.patch`](patches/whiterhino-ee-interpreter.patch) optimizes the EE interpreter paths used by PSBBN and PS2 Linux, raising emulation from roughly 15 FPS to ~60 FPS without changing instruction semantics.
+### 1. Build WhiteRhino
+
+Two patches are required:
+
+| Patch | Purpose |
+|---|---|
+| `whiterhino-dev9-large-dma.patch` | Fixes DEV9 large-DMA transfers exceeding the 8 KB SPEED FIFO. |
+| `whiterhino-ee-interpreter.patch` | Optimizes EE interpreter execution without changing instruction semantics. |
 
 ```bash
 git clone --branch whiterhino https://github.com/Arawn-Davies/whiterhino.git
 cd whiterhino
+
 git apply /path/to/psbbn-pcsx2/patches/whiterhino-dev9-large-dma.patch
 git apply /path/to/psbbn-pcsx2/patches/whiterhino-ee-interpreter.patch
-```
 
-Then build WhiteRhino the same way as PCSX2. See [PCSX2's build documentation](https://pcsx2.net/docs/contributing/) for the required system packages; a typical Ninja build is:
-
-```bash
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_SETCAP=OFF
 cmake --build build -j"$(nproc)"
 ```
 
-The launcher expects the resulting binary at `~/Applications/whiterhino/build/bin/pcsx2-qt`. If it is elsewhere, set `PSBBN_WHITERHINO_BIN` to its path.
+The interpreter optimizations improve performance from approximately 15 FPS to 60 FPS.
 
-## 2. Prepare PCSX2
+Default binary location:
 
-1. Install PCSX2 2.8.2 and complete its first-run Setup Wizard so that `~/.config/PCSX2/inis/PCSX2.ini` exists.
-2. For PSBBN, set WhiteRhino to use the **EE interpreter**. Edit `PCSX2.ini`:
+`~/Applications/whiterhino/build/bin/pcsx2-qt`
+
+Override with `PSBBN_WHITERHINO_BIN`.
+
+### 2. Configure PCSX2
+
+Complete the first-run setup to generate `~/.config/PCSX2/inis/PCSX2.ini`.
+
+For PSBBN, disable the EE recompiler:
 
 ```ini
 [EmuCore/CPU/Recompiler]
 EnableEE = false
 ```
 
-The same `PCSX2.ini` is used by stock PCSX2 2.8.2 and WhiteRhino. The installer will add the `[DEV9/Hdd]` settings for the raw HDD image.
-
-## 3. Install PSBBN and HOSDMenu to a HDD image
-
-Clone this repository and start the installer in PCSX2 mode:
+### 3. Install PSBBN
 
 ```bash
 git clone https://github.com/mschiller890/psbbn-pcsx2.git
@@ -66,55 +78,47 @@ cd psbbn-pcsx2
 ./PSBBN-Definitive-Patch.sh -pcsx2
 ```
 
-This creates a sparse 32 GiB image at `~/.config/PCSX2/DEV9hdd.raw`, attaches it to a loop device, writes `HddEnable = true` and `HddFile = ...` to `PCSX2.ini`, and detaches the loop device when you quit the Main Menu. To use a different image path:
+The installer creates a sparse 32 GiB HDD image at `~/.config/PCSX2/DEV9hdd.raw`, attaches it using a loop device and configures PCSX2 automatically.
+
+To use another location:
 
 ```bash
 ./PSBBN-Definitive-Patch.sh -pcsx2 /path/to/hdd.raw
 ```
 
-From the Main Menu:
+Choose one of the following from the Main Menu:
 
-- **1) Install PSBBN and HOSDMenu** — installs PSBBN plus HOSDMenu. Required for booting PSBBN.
-- **2) Install HOSDMenu only** — installs HOSDMenu only; works in stock PCSX2.
+- **1) Install PSBBN and HOSDMenu**
+- **2) Install HOSDMenu only**
 
-In PCSX2 mode the installer prepares a PCSX2-compatible `OSDSYS_A.XLF` with the MagicGate bit table already decrypted, which PCSX2's KELF loader requires. This file is generated at install time from the original downloaded file and is not stored in this repository.
+The PCSX2 installation mode also generates a compatible `OSDSYS_A.XLF` with its MagicGate bit table decrypted. This is generated during installation rather than distributed with the repository.
 
-## 4. Boot
-
-From the Main Menu, or directly after quitting the installer:
+### 4. Boot
 
 ```bash
-# Boot PSBBN in WhiteRhino with the EE interpreter and osdboot.elf
-scripts/pcsx2-boot.sh --psbbn
-
-# Boot HOSDMenu in stock PCSX2 2.8.2
+# HOSDMenu (stock PCSX2)
 scripts/pcsx2-boot.sh
+
+# PSBBN (WhiteRhino)
+scripts/pcsx2-boot.sh --psbbn
 ```
 
-The Main Menu also exposes these as:
+PSBBN's `osdboot.elf` is extracted from the HDD image automatically.
 
-- **7) Boot HOSDMenu in PCSX2 (direct ELF)**
-- **8) Boot PSBBN in WhiteRhino (direct ELF)**
+The Main Menu also provides options **7** and **8** for these launch methods.
 
-`--psbbn` extracts `osdboot.elf` from the HDD image automatically before launching:
+> [!TIP]
+> The PSBBN startup message "An error has occurred." can be dismissed with Circle/Back. It comes from the boot-time network check when no online connection is available.
 
-```bash
-pcsx2-qt -elf osdboot.elf -gameargs "-dev9=NICHDD"
-```
+## Configuration
 
-The **EE Recompiler is not enabled** notification and the missing `patches.zip` warning are expected when booting PSBBN this way and can be ignored. If PSBBN shows “An error has occurred.” during startup, dismiss it with Circle/Back; the dialog comes from its boot-time network check when no online connection is available.
-
-## Configuration and environment variables
-
-| Variable | Purpose |
-| --- | --- |
-| `PSBBN_WHITERHINO_BIN` | WhiteRhino `pcsx2-qt` binary for `--psbbn` (default: `~/Applications/whiterhino/build/bin/pcsx2-qt`) |
-| `PSBBN_PCSX2_BIN` | Stock PCSX2 binary or AppImage `AppRun` for HOSDMenu |
-| `PSBBN_PCSX2_IMAGE` | HDD image path (otherwise read from `[DEV9/Hdd] HddFile` in `PCSX2.ini`) |
-| `PSBBN_PCSX2_PSBBN_ELF` | Use an already-extracted `osdboot.elf` instead of extracting it from the image |
-| `PCSX2_QPA_PLATFORM` | Qt platform override; set to `xcb` if the window fails to render under Wayland |
-
-Examples:
+| Variable | Description |
+|---|---|
+| `PSBBN_WHITERHINO_BIN` | WhiteRhino executable |
+| `PSBBN_PCSX2_BIN` | PCSX2 executable or AppImage |
+| `PSBBN_PCSX2_IMAGE` | HDD image path |
+| `PSBBN_PCSX2_PSBBN_ELF` | Existing `osdboot.elf` path |
+| `PCSX2_QPA_PLATFORM` | Qt platform override (e.g. `xcb`) |
 
 ```bash
 PSBBN_WHITERHINO_BIN=/opt/whiterhino/pcsx2-qt scripts/pcsx2-boot.sh --psbbn
@@ -123,22 +127,24 @@ PCSX2_QPA_PLATFORM=xcb scripts/pcsx2-boot.sh --psbbn
 scripts/pcsx2-boot.sh --image /path/to/hdd.raw
 ```
 
-Use **q** in the Main Menu to exit and detach the loop device before copying or moving the HDD image.
+> [!IMPORTANT]
+> Exit the installer using `q` before moving or copying the HDD image. This detaches the loop device cleanly.
 
-## What this repository adds to PSBBN Definitive Project
+## Changes
 
-- `-pcsx2` installer mode that creates/attaches a 32 GiB sparse raw HDD image, configures `PCSX2.ini`, and detaches the loop device on exit.
-- Main Menu options **7)** and **8)** for direct ELF booting from the HDD image.
-- `scripts/pcsx2-boot.sh` launcher for HOSDMenu in stock PCSX2 and PSBBN in WhiteRhino.
-- `scripts/helper/device.sh` and installer updates for loop/NVMe/MMC partition naming and `PSBBN_DEVICE` targeting.
-- On-the-fly generation of the PCSX2-compatible `OSDSYS_A.XLF`.
-- `patches/whiterhino-dev9-large-dma.patch`: fixes `DEV9runFIFO()` in WhiteRhino so DMA8 transfers larger than the 8 KB SPEED FIFO complete and raise their DMA interrupt.
-- `patches/whiterhino-ee-interpreter.patch`: optimizes the WhiteRhino EE interpreter so PSBBN and PS2 Linux run at ~60 FPS instead of ~15 FPS.
+- PCSX2-specific installer mode and HDD image management.
+- Automatic PCSX2 configuration and loop-device cleanup.
+- Updated loop, NVMe and MMC partition handling.
+- Direct ELF boot support for PSBBN and HOSDMenu.
+- PCSX2-compatible `OSDSYS_A.XLF` generation.
+- WhiteRhino DEV9 DMA and EE interpreter patches.
 
 ## Credits and license
 
-- **[PSBBN Definitive Project](https://github.com/CosmicScale/PSBBN-Definitive-Project)** by CosmicScale — installer, HOSDMenu integration, assets, and documentation base. All original copyrights and license notices remain in the source files.
-- **[WhiteRhino](https://github.com/Arawn-Davies/whiterhino)** by Arawn-Davies and **[PCSX2](https://github.com/PCSX2/pcsx2)** contributors — the emulator and EE TLB/MMU fixes.
-- **Sony** — PlayStation 2, PSBBN, and HDD-OSD.
+Based on [PSBBN Definitive Project](https://github.com/CosmicScale/PSBBN-Definitive-Project) by CosmicScale.
 
-This project is licensed under the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`). See [`LICENSE`](LICENSE).
+Also using [WhiteRhino](https://github.com/Arawn-Davies/whiterhino) by Arawn-Davies and [PCSX2](https://github.com/PCSX2/pcsx2).
+
+Original copyrights and license notices are preserved.
+
+Licensed under **GPL-3.0-or-later**. See [`LICENSE`](LICENSE).
