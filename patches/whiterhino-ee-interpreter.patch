@@ -1,0 +1,2148 @@
+From 33feb4439b80d37b60547d55b20599aaab1ac0d6 Mon Sep 17 00:00:00 2001
+From: mschiller890 <mschiller890@gmail.com>
+Date: Mon, 21 Dec 2026 12:35:06 +0100
+Subject: [PATCH] EE interpreter: optimize PSBBN/Linux execution to ~60 FPS
+
+Optimize the EE interpreter hot paths used by PSBBN and PS2 Linux without
+changing instruction semantics:
+
+- Direct-map read-only TLB pages and trap writes via write_protected[]
+- Inline vmap fetch/load/store fast paths and opcode dispatch
+- Accumulate unscaled block cycles and gate event checks
+- Skip side-effect-free polling loops to the next event
+- Gate kernelreloaded debug hooks behind kernelreloadedHooksActive
+---
+ pcsx2/COP0.cpp              |    6 +-
+ pcsx2/Interpreter.cpp       | 1253 +++++++++++++++++++++++++++++++++--
+ pcsx2/Memory.cpp            |    4 +-
+ pcsx2/Memory.h              |   87 ++-
+ pcsx2/R5900.cpp             |   22 +-
+ pcsx2/R5900.h               |    2 +
+ pcsx2/R5900OpcodeImpl.cpp   |   12 +-
+ pcsx2/R5900OpcodeTables.cpp |   34 +-
+ pcsx2/R5900OpcodeTables.h   |   81 ++-
+ pcsx2/VMManager.cpp         |    1 +
+ pcsx2/vtlb.cpp              |   92 ++-
+ pcsx2/vtlb.h                |   13 +-
+ 12 files changed, 1481 insertions(+), 126 deletions(-)
+
+diff --git a/pcsx2/COP0.cpp b/pcsx2/COP0.cpp
+index e4b2360..a8b6b61 100644
+--- a/pcsx2/COP0.cpp
++++ b/pcsx2/COP0.cpp
+@@ -55,6 +55,8 @@ void WriteCP0Status(u32 value)
+ 
+ void WriteCP0Config(u32 value)
+ {
++	// Flush pending cycles using the old Config cycle-rate bit before changing it.
++	intUpdateCPUCycles();
+ 	// Protect the read-only ICacheSize (IC) and DataCacheSize (DC) bits
+ 	cpuRegs.CP0.n.Config = value & ~0xFC0;
+ 	cpuRegs.CP0.n.Config |= 0x440;
+@@ -313,7 +315,7 @@ void MapTLB(const tlbs& t, int i)
+ 					if (t.EntryLo0.D)
+ 						memSetPageAddr(addr << 12, t.PFN0() + ((addr - saddr) << 12));
+ 					else
+-						memSetPageAddrReadOnly(addr << 12);
++						memSetPageAddrReadOnly(addr << 12, t.PFN0() + ((addr - saddr) << 12));
+ 					Cpu->Clear(addr << 12, 0x400);
+ 				}
+ 			}
+@@ -333,7 +335,7 @@ void MapTLB(const tlbs& t, int i)
+ 					if (t.EntryLo1.D)
+ 						memSetPageAddr(addr << 12, t.PFN1() + ((addr - saddr) << 12));
+ 					else
+-						memSetPageAddrReadOnly(addr << 12);
++						memSetPageAddrReadOnly(addr << 12, t.PFN1() + ((addr - saddr) << 12));
+ 					Cpu->Clear(addr << 12, 0x400);
+ 				}
+ 			}
+diff --git a/pcsx2/Interpreter.cpp b/pcsx2/Interpreter.cpp
+index c207745..2edbb28 100644
+--- a/pcsx2/Interpreter.cpp
++++ b/pcsx2/Interpreter.cpp
+@@ -19,47 +19,81 @@ using namespace R5900;		// for OPCODE and OpcodeImpl
+ extern int vu0branch, vu1branch;
+ 
+ static int branch2 = 0;
+-static u32 cpuBlockCycles = 0;		// 3 bit fixed point version of cycle count
++// Instructions accumulate their unscaled cycle cost here. The CP0 Config
++// cycle-rate bit is applied once when the block is flushed, instead of on
++// every interpreted instruction.
++static u32 cpuBlockCycles = 0;
++static u32 cpuBlockRem = 0;		// leftover fractional cycles (1/8 cycle units)
+ static std::string disOut;
+ static bool intExitExecution = false;
+ static fastjmp_buf intJmpBuf;
+ static u32 intLastBranchTo;
++static u32 intLastBranchFrom;
+ 
+ void intEventTest();
++static void doBranch(u32 target);
++template <bool CheckHooks, bool CheckCache>
++static void doBranchCached(u32 target, const vtlb_private::VTLBVirtual* vmap);
+ 
+-void intUpdateCPUCycles()
++static void intUpdateCPUCyclesSlow(u32 scaled_cycles)
+ {
+-	const bool lowcycles = (cpuBlockCycles <= 40);
+ 	const s8 cyclerate = EmuConfig.Speedhacks.EECycleRate;
++	const bool lowcycles = (scaled_cycles <= 40);
+ 	u32 scale_cycles = 0;
+ 
+-	if (cyclerate == 0 || lowcycles || cyclerate < -99 || cyclerate > 3)
+-		scale_cycles = cpuBlockCycles >> 3;
++	if (lowcycles || cyclerate < -99 || cyclerate > 3)
++		scale_cycles = scaled_cycles >> 3;
+ 
+ 	else if (cyclerate > 1)
+-		scale_cycles = cpuBlockCycles >> (2 + cyclerate);
++		scale_cycles = scaled_cycles >> (2 + cyclerate);
+ 
+ 	else if (cyclerate == 1)
+-		scale_cycles = (cpuBlockCycles >> 3) / 1.3f; // Adds a mild 30% increase in clockspeed for value 1.
++		scale_cycles = (scaled_cycles >> 3) / 1.3f; // Adds a mild 30% increase in clockspeed for value 1.
+ 
+ 	else if (cyclerate == -1) // the mildest value.
+ 		// These values were manually tuned to yield mild speedup with high compatibility
+-		scale_cycles = (cpuBlockCycles <= 80 || cpuBlockCycles > 168 ? 5 : 7) * cpuBlockCycles / 32;
++		scale_cycles = (scaled_cycles <= 80 || scaled_cycles > 168 ? 5 : 7) * scaled_cycles / 32;
+ 
+ 	else
+-		scale_cycles = ((5 + (-2 * (cyclerate + 1))) * cpuBlockCycles) >> 5;
++		scale_cycles = ((5 + (-2 * (cyclerate + 1))) * scaled_cycles) >> 5;
+ 
+ 	// Ensure block cycle count is never less than 1.
+ 	cpuRegs.cycle += (scale_cycles < 1) ? 1 : scale_cycles;
+ 
+ 	if (cyclerate > 1)
+-	{
+-		cpuBlockCycles &= (0x1 << (cyclerate + 2)) - 1;
+-	}
++		cpuBlockRem = scaled_cycles & ((0x1 << (cyclerate + 2)) - 1);
+ 	else
++		cpuBlockRem = scaled_cycles & 0x7;
++}
++
++static __fi void intUpdateCPUCyclesInline()
++{
++	const u32 cycle_scale = 2 - ((cpuRegs.CP0.n.Config >> 18) & 1);
++	const u32 scaled_cycles = cpuBlockCycles * cycle_scale + cpuBlockRem;
++	cpuBlockCycles = 0;
++	cpuBlockRem = 0;
++
++	// Default cycle rate: keep this path tiny, it runs on every branch.
++	if (EmuConfig.Speedhacks.EECycleRate == 0) [[likely]]
+ 	{
+-		cpuBlockCycles &= 0x7;
++		const u32 scale_cycles = scaled_cycles >> 3;
++		cpuRegs.cycle += (scale_cycles < 1) ? 1 : scale_cycles;
++		cpuBlockRem = scaled_cycles & 0x7;
++		return;
+ 	}
++
++	intUpdateCPUCyclesSlow(scaled_cycles);
++}
++
++void intUpdateCPUCycles()
++{
++	intUpdateCPUCyclesInline();
++}
++
++void intResetCPUCycles()
++{
++	cpuBlockCycles = 0;
++	cpuBlockRem = 0;
+ }
+ 
+ // These macros are used to assemble the repassembler functions
+@@ -151,44 +185,596 @@ void intCheckMemcheck()
+ 	}
+ }
+ 
+-static void execI()
++namespace R5900 {
++namespace Interpreter {
++namespace OpcodeImpl {
++extern void RaiseAddressError(u32 addr, bool store);
++} // namespace OpcodeImpl
++} // namespace Interpreter
++} // namespace R5900
++
++static __fi void intEventTestIfDue()
+ {
+-	// execI is called for every instruction so it must remains as light as possible.
+-	// If you enable the next define, Interpreter will be much slower (around
+-	// ~4fps on 3.9GHz Haswell vs ~8fps (even 10fps on dev build))
+-	// Extra note: due to some cycle count issue PCSX2's internal debugger is
+-	// not yet usable with the interpreter
+-//#define EXTRA_DEBUG
+-#if defined(EXTRA_DEBUG) || defined(PCSX2_DEVBUILD)
+-	// check if any breakpoints or memchecks are triggered by this instruction
+-	if (isBreakpointNeeded(cpuRegs.pc))
+-		intBreakpoint(false);
++	if (static_cast<s32>(static_cast<u32>(cpuRegs.cycle) - cpuRegs.nextEventCycle) >= 0)
++		intEventTest();
++}
+ 
+-	intCheckMemcheck();
++template <bool CheckHooks, bool CheckCache>
++static __fi void execI_Decode(u32 code, const vtlb_private::VTLBVirtual* vmap)
++{
++	{
++		// Direct fast paths for the hot integer instructions. These avoid the
++		// generic opcode table walk, indirect call, and per-opcode function
++		// prologue while keeping the exact semantics of the table handlers
++		// (including cycle accounting and exception ordering).
++		if (code == 0) // NOP is the most common single instruction
++		{
++			cpuBlockCycles += 9;
++			return;
++		}
++		const u32 top = code >> 26;
++		const u32 rs = (code >> 21) & 0x1F;
++		const u32 rt = (code >> 16) & 0x1F;
++		const u32 rd = (code >> 11) & 0x1F;
+ 
+-	CBreakPoints::CommitClearSkipFirst(BREAKPOINT_EE);
+-#endif
++		switch (top)
++		{
++			case 0x00: // SPECIAL
++			{
++				const u32 fn = code & 0x3F;
++				const u32 sa = (code >> 6) & 0x1F;
+ 
+-	const u32 pc = cpuRegs.pc;
++				switch (fn)
++				{
++					case 0x00: // SLL
++						cpuBlockCycles += 9;
++						if (rd)
++							cpuRegs.GPR.r[rd].SD[0] = (s32)(cpuRegs.GPR.r[rt].UL[0] << sa);
++						return;
++
++					case 0x02: // SRL
++						cpuBlockCycles += 9;
++						if (rd)
++							cpuRegs.GPR.r[rd].SD[0] = (s32)(cpuRegs.GPR.r[rt].UL[0] >> sa);
++						return;
++
++					case 0x03: // SRA
++						cpuBlockCycles += 9;
++						if (rd)
++							cpuRegs.GPR.r[rd].SD[0] = (s32)(cpuRegs.GPR.r[rt].SL[0] >> sa);
++						return;
++
++					case 0x04: // SLLV
++						cpuBlockCycles += 9;
++						if (rd)
++							cpuRegs.GPR.r[rd].SD[0] = (s32)(cpuRegs.GPR.r[rt].UL[0] << (cpuRegs.GPR.r[rs].UL[0] & 0x1F));
++						return;
++
++					case 0x06: // SRLV
++						cpuBlockCycles += 9;
++						if (rd)
++							cpuRegs.GPR.r[rd].SD[0] = (s32)(cpuRegs.GPR.r[rt].UL[0] >> (cpuRegs.GPR.r[rs].UL[0] & 0x1F));
++						return;
++
++					case 0x07: // SRAV
++						cpuBlockCycles += 9;
++						if (rd)
++							cpuRegs.GPR.r[rd].SD[0] = (s32)(cpuRegs.GPR.r[rt].SL[0] >> (cpuRegs.GPR.r[rs].UL[0] & 0x1F));
++						return;
++
++					case 0x08: // JR
++					{
++						const u32 target = cpuRegs.GPR.r[rs].UL[0];
++						if (EmuConfig.Gamefixes.GoemonTlbHack &&
++							(target == 0x33ad48 || target == 0x35060c))
++							GoemonPreloadTlb();
++						cpuBlockCycles += 9;
++						doBranchCached<CheckHooks, CheckCache>(target, vmap);
++						return;
++					}
+ 
+-	// kernelreloaded: -kload-break CLI breakpoints. Separate from the stock
+-	// CBreakPoints machinery above (compiled out unless PCSX2_DEVBUILD/
+-	// EXTRA_DEBUG), so this works in the plain release build build.sh
+-	// produces. No-op (one empty-vector check) unless -kload-break was passed.
+-	kernelreloadedCheckBreakpoint(pc);
+-	// kernelreloaded: -kload-trace-range bounded instruction-fetch trace.
+-	// No-op (one comparison against a start/end both left at 0) unless
+-	// -kload-trace-range was passed.
+-	kernelreloadedCheckTraceRange(pc);
++					case 0x09: // JALR
++					{
++						const u32 target = cpuRegs.GPR.r[rs].UL[0];
++						cpuBlockCycles += 9;
++						if (rd)
++							cpuRegs.GPR.r[rd].UD[0] = cpuRegs.pc + 4;
++						doBranchCached<CheckHooks, CheckCache>(target, vmap);
++						return;
++					}
+ 
+-	// We need to increase the pc before executing the memRead32. An exception could appears
+-	// and it expects the PC counter to be pre-incremented
+-	cpuRegs.pc += 4;
++					case 0x0A: // MOVZ
++						cpuBlockCycles += 9;
++						if (rd && cpuRegs.GPR.r[rt].UD[0] == 0)
++							cpuRegs.GPR.r[rd].UD[0] = cpuRegs.GPR.r[rs].UD[0];
++						return;
++
++					case 0x0B: // MOVN
++						cpuBlockCycles += 9;
++						if (rd && cpuRegs.GPR.r[rt].UD[0] != 0)
++							cpuRegs.GPR.r[rd].UD[0] = cpuRegs.GPR.r[rs].UD[0];
++						return;
++
++					case 0x0F: // SYNC (no-op in PCSX2)
++						cpuBlockCycles += 9;
++						return;
++
++					case 0x10: // MFHI
++						cpuBlockCycles += 9;
++						if (rd)
++							cpuRegs.GPR.r[rd].UD[0] = cpuRegs.HI.UD[0];
++						return;
++
++					case 0x11: // MTHI
++						cpuBlockCycles += 9;
++						cpuRegs.HI.UD[0] = cpuRegs.GPR.r[rs].UD[0];
++						return;
++
++					case 0x12: // MFLO
++						cpuBlockCycles += 9;
++						if (rd)
++							cpuRegs.GPR.r[rd].UD[0] = cpuRegs.LO.UD[0];
++						return;
++
++					case 0x13: // MTLO
++						cpuBlockCycles += 9;
++						cpuRegs.LO.UD[0] = cpuRegs.GPR.r[rs].UD[0];
++						return;
++
++					case 0x21: // ADDU
++						cpuBlockCycles += 9;
++						if (rd)
++							cpuRegs.GPR.r[rd].UD[0] = u64(s64(s32(cpuRegs.GPR.r[rs].UL[0] + cpuRegs.GPR.r[rt].UL[0])));
++						return;
++
++					case 0x23: // SUBU
++						cpuBlockCycles += 9;
++						if (rd)
++							cpuRegs.GPR.r[rd].UD[0] = u64(s64(s32(cpuRegs.GPR.r[rs].UL[0] - cpuRegs.GPR.r[rt].UL[0])));
++						return;
++
++					case 0x24: // AND
++						cpuBlockCycles += 9;
++						if (rd)
++							cpuRegs.GPR.r[rd].UD[0] = cpuRegs.GPR.r[rs].UD[0] & cpuRegs.GPR.r[rt].UD[0];
++						return;
++
++					case 0x25: // OR
++						cpuBlockCycles += 9;
++						if (rd)
++							cpuRegs.GPR.r[rd].UD[0] = cpuRegs.GPR.r[rs].UD[0] | cpuRegs.GPR.r[rt].UD[0];
++						return;
++
++					case 0x26: // XOR
++						cpuBlockCycles += 9;
++						if (rd)
++							cpuRegs.GPR.r[rd].UD[0] = cpuRegs.GPR.r[rs].UD[0] ^ cpuRegs.GPR.r[rt].UD[0];
++						return;
++
++					case 0x27: // NOR
++						cpuBlockCycles += 9;
++						if (rd)
++							cpuRegs.GPR.r[rd].UD[0] = ~(cpuRegs.GPR.r[rs].UD[0] | cpuRegs.GPR.r[rt].UD[0]);
++						return;
++
++					case 0x2A: // SLT
++						cpuBlockCycles += 9;
++						if (rd)
++							cpuRegs.GPR.r[rd].UD[0] = (cpuRegs.GPR.r[rs].SD[0] < cpuRegs.GPR.r[rt].SD[0]) ? 1 : 0;
++						return;
++
++					case 0x2B: // SLTU
++						cpuBlockCycles += 9;
++						if (rd)
++							cpuRegs.GPR.r[rd].UD[0] = (cpuRegs.GPR.r[rs].UD[0] < cpuRegs.GPR.r[rt].UD[0]) ? 1 : 0;
++						return;
++
++					case 0x2D: // DADDU
++						cpuBlockCycles += 9;
++						if (rd)
++							cpuRegs.GPR.r[rd].UD[0] = cpuRegs.GPR.r[rs].UD[0] + cpuRegs.GPR.r[rt].UD[0];
++						return;
++
++					case 0x2F: // DSUBU
++						cpuBlockCycles += 9;
++						if (rd)
++							cpuRegs.GPR.r[rd].UD[0] = cpuRegs.GPR.r[rs].UD[0] - cpuRegs.GPR.r[rt].UD[0];
++						return;
++
++					case 0x38: // DSLL
++						cpuBlockCycles += 9;
++						if (rd)
++							cpuRegs.GPR.r[rd].UD[0] = cpuRegs.GPR.r[rt].UD[0] << sa;
++						return;
++
++					case 0x3A: // DSRL
++						cpuBlockCycles += 9;
++						if (rd)
++							cpuRegs.GPR.r[rd].UD[0] = cpuRegs.GPR.r[rt].UD[0] >> sa;
++						return;
++
++					case 0x3B: // DSRA
++						cpuBlockCycles += 9;
++						if (rd)
++							cpuRegs.GPR.r[rd].SD[0] = cpuRegs.GPR.r[rt].SD[0] >> sa;
++						return;
++
++					case 0x3C: // DSLL32
++						cpuBlockCycles += 9;
++						if (rd)
++							cpuRegs.GPR.r[rd].UD[0] = cpuRegs.GPR.r[rt].UD[0] << (sa + 32);
++						return;
++
++					case 0x3E: // DSRL32
++						cpuBlockCycles += 9;
++						if (rd)
++							cpuRegs.GPR.r[rd].UD[0] = cpuRegs.GPR.r[rt].UD[0] >> (sa + 32);
++						return;
++
++					case 0x3F: // DSRA32
++						cpuBlockCycles += 9;
++						if (rd)
++							cpuRegs.GPR.r[rd].SD[0] = cpuRegs.GPR.r[rt].SD[0] >> (sa + 32);
++						return;
++
++					default:
++						break;
++				}
++				break;
++			}
+ 
+-	// interprete instruction
+-	cpuRegs.code = memRead32( pc );
++			case 0x01: // REGIMM
++			{
++				const u32 target = cpuRegs.pc + ((s32)(s16)code * 4);
++				switch (rt)
++				{
++					case 0x00: // BLTZ
++						cpuBlockCycles += 11;
++						if (cpuRegs.GPR.r[rs].SD[0] < 0) { doBranchCached<CheckHooks, CheckCache>(target, vmap); }
++						return;
++					case 0x01: // BGEZ
++						cpuBlockCycles += 11;
++						if (cpuRegs.GPR.r[rs].SD[0] >= 0) { doBranchCached<CheckHooks, CheckCache>(target, vmap); }
++						return;
++					case 0x02: // BLTZL
++						cpuBlockCycles += 11;
++						if (cpuRegs.GPR.r[rs].SD[0] < 0) { doBranchCached<CheckHooks, CheckCache>(target, vmap); }
++						else { cpuRegs.pc += 4; intEventTestIfDue(); }
++						return;
++					case 0x03: // BGEZL
++						cpuBlockCycles += 11;
++						if (cpuRegs.GPR.r[rs].SD[0] >= 0) { doBranchCached<CheckHooks, CheckCache>(target, vmap); }
++						else { cpuRegs.pc += 4; intEventTestIfDue(); }
++						return;
++					case 0x10: // BLTZAL
++						cpuBlockCycles += 11;
++						cpuRegs.GPR.r[31].UD[0] = cpuRegs.pc + 4;
++						if (cpuRegs.GPR.r[rs].SD[0] < 0) { doBranchCached<CheckHooks, CheckCache>(target, vmap); }
++						return;
++					case 0x11: // BGEZAL
++						cpuBlockCycles += 11;
++						cpuRegs.GPR.r[31].UD[0] = cpuRegs.pc + 4;
++						if (cpuRegs.GPR.r[rs].SD[0] >= 0) { doBranchCached<CheckHooks, CheckCache>(target, vmap); }
++						return;
++					case 0x12: // BLTZALL
++						cpuBlockCycles += 11;
++						cpuRegs.GPR.r[31].UD[0] = cpuRegs.pc + 4;
++						if (cpuRegs.GPR.r[rs].SD[0] < 0) { doBranchCached<CheckHooks, CheckCache>(target, vmap); }
++						else { cpuRegs.pc += 4; intEventTestIfDue(); }
++						return;
++					case 0x13: // BGEZALL
++						cpuBlockCycles += 11;
++						cpuRegs.GPR.r[31].UD[0] = cpuRegs.pc + 4;
++						if (cpuRegs.GPR.r[rs].SD[0] >= 0) { doBranchCached<CheckHooks, CheckCache>(target, vmap); }
++						else { cpuRegs.pc += 4; intEventTestIfDue(); }
++						return;
++					default:
++						break;
++				}
++				break;
++			}
++
++			case 0x02: // J
++				cpuBlockCycles += 9;
++				doBranchCached<CheckHooks, CheckCache>(((code & 0x03FFFFFF) << 2) + (cpuRegs.pc & 0xF0000000), vmap);
++				return;
++
++			case 0x03: // JAL
++			{
++				const u32 target = ((code & 0x03FFFFFF) << 2) + (cpuRegs.pc & 0xF0000000);
++				if (EmuConfig.Gamefixes.GoemonTlbHack && target == 0x3563b8)
++					GoemonUnloadTlb(cpuRegs.GPR.n.a0.UL[0]);
++				cpuBlockCycles += 9;
++				cpuRegs.GPR.r[31].UD[0] = cpuRegs.pc + 4;
++				doBranchCached<CheckHooks, CheckCache>(target, vmap);
++				return;
++			}
++
++			case 0x04: // BEQ
++				cpuBlockCycles += 11;
++				if (cpuRegs.GPR.r[rs].SD[0] == cpuRegs.GPR.r[rt].SD[0])
++					doBranchCached<CheckHooks, CheckCache>(cpuRegs.pc + ((s32)(s16)code * 4), vmap);
++				else
++					intEventTestIfDue();
++				return;
++
++			case 0x05: // BNE
++				cpuBlockCycles += 11;
++				if (cpuRegs.GPR.r[rs].SD[0] != cpuRegs.GPR.r[rt].SD[0])
++					doBranchCached<CheckHooks, CheckCache>(cpuRegs.pc + ((s32)(s16)code * 4), vmap);
++				else
++					intEventTestIfDue();
++				return;
++
++			case 0x06: // BLEZ
++				cpuBlockCycles += 11;
++				if (cpuRegs.GPR.r[rs].SD[0] <= 0)
++					doBranchCached<CheckHooks, CheckCache>(cpuRegs.pc + ((s32)(s16)code * 4), vmap);
++				return;
++
++			case 0x07: // BGTZ
++				cpuBlockCycles += 11;
++				if (cpuRegs.GPR.r[rs].SD[0] > 0)
++					doBranchCached<CheckHooks, CheckCache>(cpuRegs.pc + ((s32)(s16)code * 4), vmap);
++				return;
++
++			case 0x09: // ADDIU
++				cpuBlockCycles += 9;
++				if (rt)
++					cpuRegs.GPR.r[rt].UD[0] = u64(s64(s32(cpuRegs.GPR.r[rs].UL[0] + (u32)(s32)(s16)code)));
++				return;
++
++			case 0x0A: // SLTI
++				cpuBlockCycles += 9;
++				if (rt)
++					cpuRegs.GPR.r[rt].UD[0] = (cpuRegs.GPR.r[rs].SD[0] < (s64)(s16)code) ? 1 : 0;
++				return;
++
++			case 0x0B: // SLTIU
++				cpuBlockCycles += 9;
++				if (rt)
++					cpuRegs.GPR.r[rt].UD[0] = (cpuRegs.GPR.r[rs].UD[0] < (u64)(s64)(s16)code) ? 1 : 0;
++				return;
++
++			case 0x0C: // ANDI
++				cpuBlockCycles += 9;
++				if (rt)
++					cpuRegs.GPR.r[rt].UD[0] = cpuRegs.GPR.r[rs].UD[0] & (u64)(code & 0xFFFF);
++				return;
++
++			case 0x0D: // ORI
++				cpuBlockCycles += 9;
++				if (rt)
++					cpuRegs.GPR.r[rt].UD[0] = cpuRegs.GPR.r[rs].UD[0] | (u64)(code & 0xFFFF);
++				return;
++
++			case 0x0E: // XORI
++				cpuBlockCycles += 9;
++				if (rt)
++					cpuRegs.GPR.r[rt].UD[0] = cpuRegs.GPR.r[rs].UD[0] ^ (u64)(code & 0xFFFF);
++				return;
++
++			case 0x0F: // LUI
++				cpuBlockCycles += 9;
++				if (rt)
++					cpuRegs.GPR.r[rt].UD[0] = (s32)(code << 16);
++				return;
++
++			case 0x14: // BEQL
++				cpuBlockCycles += 11;
++				if (cpuRegs.GPR.r[rs].SD[0] == cpuRegs.GPR.r[rt].SD[0])
++					doBranchCached<CheckHooks, CheckCache>(cpuRegs.pc + ((s32)(s16)code * 4), vmap);
++				else { cpuRegs.pc += 4; intEventTestIfDue(); }
++				return;
++
++			case 0x15: // BNEL
++				cpuBlockCycles += 11;
++				if (cpuRegs.GPR.r[rs].SD[0] != cpuRegs.GPR.r[rt].SD[0])
++					doBranchCached<CheckHooks, CheckCache>(cpuRegs.pc + ((s32)(s16)code * 4), vmap);
++				else { cpuRegs.pc += 4; intEventTestIfDue(); }
++				return;
++
++			case 0x16: // BLEZL
++				cpuBlockCycles += 11;
++				if (cpuRegs.GPR.r[rs].SD[0] <= 0)
++					doBranchCached<CheckHooks, CheckCache>(cpuRegs.pc + ((s32)(s16)code * 4), vmap);
++				else { cpuRegs.pc += 4; intEventTestIfDue(); }
++				return;
++
++			case 0x17: // BGTZL
++				cpuBlockCycles += 11;
++				if (cpuRegs.GPR.r[rs].SD[0] > 0)
++					doBranchCached<CheckHooks, CheckCache>(cpuRegs.pc + ((s32)(s16)code * 4), vmap);
++				else { cpuRegs.pc += 4; intEventTestIfDue(); }
++				return;
++
++			case 0x20: // LB
++			{
++				const u32 addr = cpuRegs.GPR.r[rs].UL[0] + (u32)(s32)(s16)code;
++				cpuBlockCycles += 14;
++				if constexpr (!CheckCache)
++				{
++					const auto vmv = vmap[addr >> vtlb_private::VTLB_PAGE_BITS];
++					if (!vmv.isHandler(addr)) [[likely]]
++					{
++						if (rt)
++							cpuRegs.GPR.r[rt].SD[0] = *reinterpret_cast<const s8*>(vmv.assumePtr(addr));
++						return;
++					}
++				}
++				const s8 val = (s8)vtlb_memRead<mem8_t>(addr);
++				if (rt)
++				{
++					cpuRegs.GPR.r[rt].SD[0] = val;
++					if ((addr & 0xFFFFE000) == 0x10000000) { intUpdateCPUCyclesInline(); intEventTest(); }
++				}
++				return;
++			}
+ 
+-	const OPCODE& opcode = GetCurrentInstruction();
++			case 0x21: // LH
++			{
++				const u32 addr = cpuRegs.GPR.r[rs].UL[0] + (u32)(s32)(s16)code;
++				cpuBlockCycles += 14;
++				if (addr & 1) [[unlikely]]
++					R5900::Interpreter::OpcodeImpl::RaiseAddressError(addr, false);
++				if constexpr (!CheckCache)
++				{
++					const auto vmv = vmap[addr >> vtlb_private::VTLB_PAGE_BITS];
++					if (!vmv.isHandler(addr)) [[likely]]
++					{
++						if (rt)
++							cpuRegs.GPR.r[rt].SD[0] = *reinterpret_cast<const s16*>(vmv.assumePtr(addr));
++						return;
++					}
++				}
++				const s16 val = (s16)vtlb_memRead<mem16_t>(addr);
++				if (rt)
++				{
++					cpuRegs.GPR.r[rt].SD[0] = val;
++					if ((addr & 0xFFFFE000) == 0x10000000) { intUpdateCPUCyclesInline(); intEventTest(); }
++				}
++				return;
++			}
++
++			case 0x23: // LW
++			{
++				const u32 addr = cpuRegs.GPR.r[rs].UL[0] + (u32)(s32)(s16)code;
++				cpuBlockCycles += 14;
++				if (addr & 3) [[unlikely]]
++					R5900::Interpreter::OpcodeImpl::RaiseAddressError(addr, false);
++				if constexpr (!CheckCache)
++				{
++					const auto vmv = vmap[addr >> vtlb_private::VTLB_PAGE_BITS];
++					if (!vmv.isHandler(addr)) [[likely]]
++					{
++						if (rt)
++							cpuRegs.GPR.r[rt].SD[0] = (s32)(*reinterpret_cast<const u32*>(vmv.assumePtr(addr)));
++						return;
++					}
++				}
++				const u32 val = vtlb_memRead<mem32_t>(addr);
++				if (rt)
++				{
++					cpuRegs.GPR.r[rt].SD[0] = (s32)val;
++					if ((addr & 0xFFFFE000) == 0x10000000) { intUpdateCPUCyclesInline(); intEventTest(); }
++				}
++				return;
++			}
++
++			case 0x24: // LBU
++			{
++				const u32 addr = cpuRegs.GPR.r[rs].UL[0] + (u32)(s32)(s16)code;
++				cpuBlockCycles += 14;
++				if constexpr (!CheckCache)
++				{
++					const auto vmv = vmap[addr >> vtlb_private::VTLB_PAGE_BITS];
++					if (!vmv.isHandler(addr)) [[likely]]
++					{
++						if (rt)
++							cpuRegs.GPR.r[rt].UD[0] = *reinterpret_cast<const u8*>(vmv.assumePtr(addr));
++						return;
++					}
++				}
++				const u8 val = vtlb_memRead<mem8_t>(addr);
++				if (rt)
++				{
++					cpuRegs.GPR.r[rt].UD[0] = val;
++					if ((addr & 0xFFFFE000) == 0x10000000) { intUpdateCPUCyclesInline(); intEventTest(); }
++				}
++				return;
++			}
++
++			case 0x25: // LHU
++			{
++				const u32 addr = cpuRegs.GPR.r[rs].UL[0] + (u32)(s32)(s16)code;
++				cpuBlockCycles += 14;
++				if (addr & 1) [[unlikely]]
++					R5900::Interpreter::OpcodeImpl::RaiseAddressError(addr, false);
++				if constexpr (!CheckCache)
++				{
++					const auto vmv = vmap[addr >> vtlb_private::VTLB_PAGE_BITS];
++					if (!vmv.isHandler(addr)) [[likely]]
++					{
++						if (rt)
++							cpuRegs.GPR.r[rt].UD[0] = *reinterpret_cast<const u16*>(vmv.assumePtr(addr));
++						return;
++					}
++				}
++				const u16 val = vtlb_memRead<mem16_t>(addr);
++				if (rt)
++				{
++					cpuRegs.GPR.r[rt].UD[0] = val;
++					if ((addr & 0xFFFFE000) == 0x10000000) { intUpdateCPUCyclesInline(); intEventTest(); }
++				}
++				return;
++			}
++
++			case 0x27: // LWU
++			{
++				const u32 addr = cpuRegs.GPR.r[rs].UL[0] + (u32)(s32)(s16)code;
++				cpuBlockCycles += 14;
++				if (addr & 3) [[unlikely]]
++					R5900::Interpreter::OpcodeImpl::RaiseAddressError(addr, false);
++				const u32 val = vtlb_memReadInlineCached<mem32_t, CheckCache>(addr, vmap);
++				if (rt)
++					cpuRegs.GPR.r[rt].UD[0] = val;
++				return;
++			}
++
++			case 0x28: // SB
++			{
++				const u32 addr = cpuRegs.GPR.r[rs].UL[0] + (u32)(s32)(s16)code;
++				cpuBlockCycles += 14;
++				vtlb_memWriteInlineCached<mem8_t, CheckCache>(addr, cpuRegs.GPR.r[rt].UC[0], vmap);
++				return;
++			}
++
++			case 0x29: // SH
++			{
++				const u32 addr = cpuRegs.GPR.r[rs].UL[0] + (u32)(s32)(s16)code;
++				cpuBlockCycles += 14;
++				if (addr & 1) [[unlikely]]
++					R5900::Interpreter::OpcodeImpl::RaiseAddressError(addr, true);
++				vtlb_memWriteInlineCached<mem16_t, CheckCache>(addr, cpuRegs.GPR.r[rt].US[0], vmap);
++				return;
++			}
++
++			case 0x2B: // SW
++			{
++				const u32 addr = cpuRegs.GPR.r[rs].UL[0] + (u32)(s32)(s16)code;
++				cpuBlockCycles += 14;
++				if (addr & 3) [[unlikely]]
++					R5900::Interpreter::OpcodeImpl::RaiseAddressError(addr, true);
++				vtlb_memWriteInlineCached<mem32_t, CheckCache>(addr, cpuRegs.GPR.r[rt].UL[0], vmap);
++				return;
++			}
++
++			case 0x37: // LD
++			{
++				const u32 addr = cpuRegs.GPR.r[rs].UL[0] + (u32)(s32)(s16)code;
++				cpuBlockCycles += 14;
++				if (addr & 7) [[unlikely]]
++					R5900::Interpreter::OpcodeImpl::RaiseAddressError(addr, false);
++				cpuRegs.GPR.r[rt].UD[0] = vtlb_memReadInlineCached<mem64_t, CheckCache>(addr, vmap);
++				return;
++			}
++
++			case 0x3F: // SD
++			{
++				const u32 addr = cpuRegs.GPR.r[rs].UL[0] + (u32)(s32)(s16)code;
++				cpuBlockCycles += 14;
++				if (addr & 7) [[unlikely]]
++					R5900::Interpreter::OpcodeImpl::RaiseAddressError(addr, true);
++				vtlb_memWriteInlineCached<mem64_t, CheckCache>(addr, cpuRegs.GPR.r[rt].UD[0], vmap);
++				return;
++			}
++
++			default:
++				break;
++		}
++	}
++
++	const OPCODE& opcode = GetCurrentInstructionFast(cpuRegs.code);
+ #if 0
+ 	static long int runs = 0;
+ 	//use this to find out what opcodes your game uses. very slow! (rama)
+@@ -205,6 +791,7 @@ static void execI()
+ #endif
+ 
+ #if 0
++	const u32 pc = cpuRegs.pc - 4;
+ 	static long int print_me = 0;
+ 	// Based on cycle
+ 	// if ( cpuRegs.cycle > 0x4f24d714 )
+@@ -223,26 +810,359 @@ static void execI()
+ #endif
+ 
+ 
+-	cpuBlockCycles += opcode.cycles * (2 - ((cpuRegs.CP0.n.Config >> 18) & 0x1));
++	cpuBlockCycles += opcode.cycles;
+ 
+ 	opcode.interpret();
+ }
+ 
+-static __fi void _doBranch_shared(u32 tar)
++template <bool CheckHooks, bool CheckCache>
++static __attribute__((noinline)) void execI_DecodeSlow(u32 code, const vtlb_private::VTLBVirtual* vmap)
++{
++	execI_Decode<CheckHooks, CheckCache>(code, vmap);
++}
++
++template <bool CheckHooks, bool CheckCache>
++static __fi void execI_Inline(const vtlb_private::VTLBVirtual* vmap)
++{
++	// execI is called for every instruction so it must remains as light as possible.
++	// If you enable the next define, Interpreter will be much slower (around
++	// ~4fps on 3.9GHz Haswell vs ~8fps (even 10fps on dev build))
++	// Extra note: due to some cycle count issue PCSX2's internal debugger is
++	// not yet usable with the interpreter
++//#define EXTRA_DEBUG
++#if defined(EXTRA_DEBUG) || defined(PCSX2_DEVBUILD)
++	// check if any breakpoints or memchecks are triggered by this instruction
++	if (isBreakpointNeeded(cpuRegs.pc))
++		intBreakpoint(false);
++
++	intCheckMemcheck();
++
++	CBreakPoints::CommitClearSkipFirst(BREAKPOINT_EE);
++#endif
++
++	const u32 pc = cpuRegs.pc;
++
++	// kernelreloaded: -kload-break / -kload-trace-range instrumentation.
++	// Guarded by one flag here so the normal case costs a single predictable
++	// load+branch per instruction instead of two out-of-line function calls.
++	if constexpr (CheckHooks)
++	{
++		if (kernelreloadedHooksActive)
++		{
++			kernelreloadedCheckBreakpoint(pc);
++			kernelreloadedCheckTraceRange(pc);
++		}
++	}
++
++	// We need to increase the pc before executing the memRead32. An exception could appears
++	// and it expects the PC counter to be pre-incremented
++	cpuRegs.pc += 4;
++
++	// interprete instruction
++	cpuRegs.code = vtlb_memReadInlineCached<mem32_t, CheckCache>(pc, vmap);
++	execI_Decode<CheckHooks, CheckCache>(cpuRegs.code, vmap);
++}
++
++
++static __fi void execI()
++{
++	const vtlb_private::VTLBVirtual* const vmap = vtlb_private::vtlbdata.vmap;
++	if (!vtlb_private::need_cache_check)
++		execI_Inline<true, false>(vmap);
++	else
++		execI_Inline<true, true>(vmap);
++}
++
++// Conservative detector for small polling loops of the form:
++//
++//   T:        ...straight-line, side-effect-free instructions...
++//   E:        beq/bne/... -> F     (forward branch, NOP delay slot)
++//   E+8:      ...skipped block (e.g. a callback)...
++//   F (=B-4): ...straight-line, side-effect-free instructions...
++//   B:        beq/bne/... -> T     (backward branch, NOP delay slot)
++//
++// The forward branch at E must have just been taken (tracked through the last
++// branch history), so the skipped block was not executed on this iteration.
++// If both straight-line segments only compute fresh values from constants or
++// plain main-RAM loads, and the loop has no loop-carried register dependency,
++// then spinning through it can only be broken by a memory change from an event.
++// In that case advancing the cycle counter to the next event is equivalent to
++// running the loop, while retaining the exact register state at label T.
++//
++// This is the same idea as PCSX2's WaitLoop hack, generalized to the two-branch
++// polling loops that the original single-target check misses.
++struct PollLoopValidator
+ {
++	const vtlb_private::VTLBVirtual* vmap;
++	u32 loads;
++	u32 reads;
++	u32 val[32];
++	u8 known[32];
++
++	explicit PollLoopValidator(const vtlb_private::VTLBVirtual* vmp)
++		: vmap(vmp), loads(1u), reads(0u)
++	{
++		for (u32 i = 0; i < 32; i++)
++		{
++			val[i] = cpuRegs.GPR.r[i].UL[0];
++			known[i] = 1;
++		}
++		val[0] = 0;
++	}
++
++	bool apply_alu(u32 rd, u32 src_mask, bool src_known, u32 result)
++	{
++		if (rd == 0)
++			return true;
++
++		const bool fresh = (src_mask & ~loads) == 0;
++		if (!fresh)
++		{
++			reads |= src_mask;
++			if (reads & (1u << rd))
++				return false;
++		}
++		else
++		{
++			loads |= (1u << rd);
++		}
++
++		known[rd] = src_known ? 1 : 0;
++		val[rd] = result;
++		return true;
++	}
++
++	bool apply_load(u32 rt, u32 base, s32 offset, u32 size)
++	{
++		if (!known[base])
++			return false;
++
++		const u32 addr = val[base] + static_cast<u32>(offset);
++		if (size == 2 && (addr & 1))
++			return false;
++		if (size == 4 && (addr & 3))
++			return false;
++
++		// Only direct-mapped main RAM loads are side-effect free.
++		if ((addr & 0x1FFFFFFFu) >= 0x02000000u)
++			return false;
++		const auto vmv = vmap[addr >> vtlb_private::VTLB_PAGE_BITS];
++		if (vmv.isHandler(addr))
++			return false;
++
++		if (rt == 0)
++			return true;
++
++		const bool fresh = (loads & (1u << base)) != 0;
++		if (!fresh)
++		{
++			reads |= (1u << base);
++			if (reads & (1u << rt))
++				return false;
++		}
++		else
++		{
++			loads |= (1u << rt);
++		}
++
++		known[rt] = 0;
++		val[rt] = 0;
++		return true;
++	}
++
++	bool step(u32 code)
++	{
++		if (code == 0)
++			return true;
++
++		const u32 op = code >> 26;
++		const u32 rs = (code >> 21) & 0x1F;
++		const u32 rt = (code >> 16) & 0x1F;
++		const u32 rd = (code >> 11) & 0x1F;
++		const u32 imm = code & 0xFFFF;
++		const s16 simm = static_cast<s16>(imm);
++
++		switch (op)
++		{
++			case 0x00: // SPECIAL
++			{
++				const u32 fn = code & 0x3F;
++				const u32 sa = (code >> 6) & 0x1F;
++				switch (fn)
++				{
++					case 0x00: // SLL
++						return apply_alu(rd, 1u << rt, known[rt], val[rt] << sa);
++					case 0x02: // SRL
++						return apply_alu(rd, 1u << rt, known[rt], val[rt] >> sa);
++					case 0x03: // SRA
++						return apply_alu(rd, 1u << rt, known[rt],
++							static_cast<u32>(static_cast<s32>(val[rt]) >> sa));
++					case 0x04: // SLLV
++						return apply_alu(rd, (1u << rs) | (1u << rt), known[rs] && known[rt],
++							val[rt] << (val[rs] & 0x1F));
++					case 0x06: // SRLV
++						return apply_alu(rd, (1u << rs) | (1u << rt), known[rs] && known[rt],
++							val[rt] >> (val[rs] & 0x1F));
++					case 0x07: // SRAV
++						return apply_alu(rd, (1u << rs) | (1u << rt), known[rs] && known[rt],
++							static_cast<u32>(static_cast<s32>(val[rt]) >> (val[rs] & 0x1F)));
++					case 0x21: // ADDU
++						return apply_alu(rd, (1u << rs) | (1u << rt), known[rs] && known[rt],
++							val[rs] + val[rt]);
++					case 0x23: // SUBU
++						return apply_alu(rd, (1u << rs) | (1u << rt), known[rs] && known[rt],
++							val[rs] - val[rt]);
++					case 0x24: // AND
++						return apply_alu(rd, (1u << rs) | (1u << rt), known[rs] && known[rt],
++							val[rs] & val[rt]);
++					case 0x25: // OR
++						return apply_alu(rd, (1u << rs) | (1u << rt), known[rs] && known[rt],
++							val[rs] | val[rt]);
++					case 0x26: // XOR
++						return apply_alu(rd, (1u << rs) | (1u << rt), known[rs] && known[rt],
++							val[rs] ^ val[rt]);
++					case 0x27: // NOR
++						return apply_alu(rd, (1u << rs) | (1u << rt), known[rs] && known[rt],
++							~(val[rs] | val[rt]));
++					case 0x2A: // SLT
++					case 0x2B: // SLTU
++						// Result is a branch/compare value; no need to model it
++						// precisely since it is only used by other ALU ops would
++						// add complexity, mark it unknown if ever used as an address.
++						return apply_alu(rd, (1u << rs) | (1u << rt), false, 0);
++					default:
++						return false;
++				}
++			}
++
++			case 0x09: // ADDIU
++				return apply_alu(rt, 1u << rs, known[rs], val[rs] + static_cast<u32>(static_cast<s32>(simm)));
++			case 0x0A: // SLTI
++			case 0x0B: // SLTIU
++				return apply_alu(rt, 1u << rs, false, 0);
++			case 0x0C: // ANDI
++				return apply_alu(rt, 1u << rs, known[rs], val[rs] & imm);
++			case 0x0D: // ORI
++				return apply_alu(rt, 1u << rs, known[rs], val[rs] | imm);
++			case 0x0E: // XORI
++				return apply_alu(rt, 1u << rs, known[rs], val[rs] ^ imm);
++			case 0x0F: // LUI
++				return apply_alu(rt, 0, true, code << 16);
++
++			case 0x20: // LB
++			case 0x24: // LBU
++				return apply_load(rt, rs, simm, 1);
++			case 0x21: // LH
++			case 0x25: // LHU
++				return apply_load(rt, rs, simm, 2);
++			case 0x23: // LW
++			case 0x27: // LWU
++				return apply_load(rt, rs, simm, 4);
++
++			default:
++				return false;
++		}
++	}
++};
++
++static bool read_direct_code(u32 addr, const vtlb_private::VTLBVirtual* vmap, u32* out)
++{
++	if (addr & 3)
++		return false;
++	const auto vmv = vmap[addr >> vtlb_private::VTLB_PAGE_BITS];
++	if (vmv.isHandler(addr))
++		return false;
++	*out = *reinterpret_cast<const u32*>(vmv.assumePtr(addr));
++	return true;
++}
++
++static bool decode_plain_branch(u32 code, u32 pc, u32* out_target)
++{
++	const u32 op = code >> 26;
++	if (op == 0x01)
++	{
++		const u32 rt = (code >> 16) & 0x1F;
++		if (rt >= 0x04)
++			return false;
++	}
++	else if (op != 0x04 && op != 0x05 && op != 0x06 && op != 0x07)
++	{
++		return false;
++	}
++
++	const s32 off = static_cast<s32>(static_cast<s16>(code & 0xFFFF)) << 2;
++	*out_target = pc + 4 + static_cast<u32>(off);
++	return true;
++}
++
++static bool trySkipPollingLoop(u32 target, u32 branch_pc, u32 prev_from, u32 prev_to)
++{
++	if (!(target < branch_pc))
++		return false;
++	if ((branch_pc - target) > (4 * 16))
++		return false;
++
++	// The previous branch must be the forward branch inside this loop that
++	// skipped the block between E+8 and F, landing on F = B-4.
++	const u32 forward_to = branch_pc - 4;
++	if (prev_to != forward_to)
++		return false;
++	if (prev_from < target || prev_from + 12 > branch_pc || (prev_from & 3) != 0)
++		return false;
++
++	const vtlb_private::VTLBVirtual* const vmap = vtlb_private::vtlbdata.vmap;
++
++	u32 branch_code, delay_code, forward_code, forward_delay;
++	if (!read_direct_code(branch_pc, vmap, &branch_code) ||
++		!read_direct_code(branch_pc + 4, vmap, &delay_code) ||
++		!read_direct_code(prev_from, vmap, &forward_code) ||
++		!read_direct_code(prev_from + 4, vmap, &forward_delay))
++	{
++		return false;
++	}
++
++	if (delay_code != 0 || forward_delay != 0)
++		return false;
++
++	u32 decoded_target;
++	if (!decode_plain_branch(branch_code, branch_pc, &decoded_target) || decoded_target != target)
++		return false;
++	if (!decode_plain_branch(forward_code, prev_from, &decoded_target) || decoded_target != forward_to)
++		return false;
++
++	PollLoopValidator validator(vmap);
++	for (u32 pc = target; pc < prev_from; pc += 4)
++	{
++		u32 code;
++		if (!read_direct_code(pc, vmap, &code) || !validator.step(code))
++			return false;
++	}
++	for (u32 pc = forward_to; pc < branch_pc; pc += 4)
++	{
++		u32 code;
++		if (!read_direct_code(pc, vmap, &code) || !validator.step(code))
++			return false;
++	}
++	return true;
++}
++
++template <bool CheckHooks, bool CheckCache>
++static __fi void _doBranch_shared(u32 tar, const vtlb_private::VTLBVirtual* vmap)
++{
++	const u32 branch_pc = cpuRegs.pc - 4;
+ 	branch2 = cpuRegs.branch = 1;
+-	execI();
++	execI_Inline<CheckHooks, CheckCache>(vmap);
+ 
+ 	// branch being 0 means an exception was thrown, since only the exception
+ 	// handler should ever clear it.
+ 
+-	if( cpuRegs.branch != 0 )
++	if (cpuRegs.branch != 0)
+ 	{
+ 		if (Cpu == &intCpu)
+ 		{
+ 			if (intLastBranchTo == tar && EmuConfig.Speedhacks.WaitLoop)
+ 			{
+-				intUpdateCPUCycles();
++				intUpdateCPUCyclesInline();
+ 				bool can_skip = true;
+ 				if (tar != 0x81fc0)
+ 				{
+@@ -270,27 +1190,212 @@ static __fi void _doBranch_shared(u32 tar)
+ 				}
+ 			}
+ 		}
++		intLastBranchFrom = branch_pc;
+ 		intLastBranchTo = tar;
+ 		cpuRegs.pc = tar;
+ 		cpuRegs.branch = 0;
+ 	}
+ }
+ 
+-static void doBranch( u32 target )
++// Out-of-line tail of a taken branch. Kept out of doBranchCached so the hot
++// NOP-delay-slot path is a leaf with no calls and needs no callee-saved saves.
++template <bool CheckHooks, bool CheckCache>
++static __attribute__((noinline)) void doBranchFinishSlow(u32 target, u32 branch_pc)
+ {
+-	_doBranch_shared( target );
+-	intUpdateCPUCycles();
++	if (cpuRegs.branch != 0)
++	{
++		if (Cpu == &intCpu && EmuConfig.Speedhacks.WaitLoop)
++		{
++			bool can_skip = false;
++			if (intLastBranchTo == target)
++			{
++				// Original single-target WaitLoop path.
++				intUpdateCPUCyclesInline();
++				can_skip = true;
++				if (target != 0x81fc0)
++				{
++					if ((cpuRegs.pc - target) < (4 * 10))
++					{
++						for (u32 i = target; i < cpuRegs.pc; i += 4)
++						{
++							if (PSM(i) != 0)
++							{
++								can_skip = false;
++								break;
++							}
++						}
++					}
++					else
++						can_skip = false;
++				}
++			}
++			else if constexpr (!CheckHooks && !CheckCache)
++			{
++				can_skip = trySkipPollingLoop(target, branch_pc, intLastBranchFrom, intLastBranchTo);
++				if (can_skip)
++					intUpdateCPUCyclesInline();
++			}
++
++			if (can_skip)
++			{
++				if (static_cast<s32>(cpuRegs.nextEventCycle - cpuRegs.cycle) > 0)
++					cpuRegs.cycle = cpuRegs.nextEventCycle;
++				else
++					cpuRegs.nextEventCycle = cpuRegs.cycle;
++			}
++		}
++		intLastBranchFrom = branch_pc;
++		intLastBranchTo = target;
++		cpuRegs.pc = target;
++		cpuRegs.branch = 0;
++	}
++
++	intUpdateCPUCyclesInline();
++	intEventTest();
++}
++
++template <bool CheckHooks, bool CheckCache>
++static __attribute__((noinline)) void doBranchDelayDecoded(u32 target, u32 code, const vtlb_private::VTLBVirtual* vmap)
++{
++	const u32 branch_pc = cpuRegs.pc - 4;
++	if (code == 0)
++		cpuBlockCycles += 9;
++	else
++		execI_Decode<CheckHooks, CheckCache>(code, vmap);
++
++	doBranchFinishSlow<CheckHooks, CheckCache>(target, branch_pc);
++}
++
++template <bool CheckHooks, bool CheckCache>
++static __attribute__((noinline)) void doBranchDelaySlowFetch(u32 target, u32 dspc, const vtlb_private::VTLBVirtual* vmap)
++{
++	const u32 code = vtlb_memRead<mem32_t>(dspc);
++	cpuRegs.code = code;
++	doBranchDelayDecoded<CheckHooks, CheckCache>(target, code, vmap);
++}
++
++static __attribute__((noinline)) void doBranchEventCheckSlow()
++{
++	intEventTest();
++}
++
++template <bool CheckHooks, bool CheckCache>
++static __attribute__((noinline)) void doBranchCycleRateSlow(u32 scaled_cycles)
++{
++	intUpdateCPUCyclesSlow(scaled_cycles);
+ 	intEventTest();
+ }
+ 
++template <bool CheckHooks, bool CheckCache>
++static void doBranchCached(u32 target, const vtlb_private::VTLBVirtual* vmap)
++{
++	branch2 = cpuRegs.branch = 1;
++
++	const u32 dspc = cpuRegs.pc;
++	if constexpr (CheckHooks)
++	{
++		if (kernelreloadedHooksActive)
++		{
++			kernelreloadedCheckBreakpoint(dspc);
++			kernelreloadedCheckTraceRange(dspc);
++		}
++	}
++	cpuRegs.pc = dspc + 4;
++
++	if constexpr (CheckCache)
++	{
++		doBranchDelaySlowFetch<CheckHooks, CheckCache>(target, dspc, vmap);
++		return;
++	}
++	else
++	{
++		const u32 page = dspc >> vtlb_private::VTLB_PAGE_BITS;
++		const auto vmv = vmap[page];
++		if (vmv.isHandler(dspc)) [[unlikely]]
++		{
++			doBranchDelaySlowFetch<CheckHooks, CheckCache>(target, dspc, vmap);
++			return;
++		}
++		const u32 code = *reinterpret_cast<const u32*>(vmv.assumePtr(dspc));
++		cpuRegs.code = code;
++		if (code != 0) [[unlikely]]
++		{
++			doBranchDelayDecoded<CheckHooks, CheckCache>(target, code, vmap);
++			return;
++		}
++	}
++
++	// Common path: NOP delay slot, branch not redirected by an exception.
++	cpuBlockCycles += 9;
++	if (cpuRegs.branch != 0)
++	{
++		const u32 branch_pc = dspc - 4;
++		bool wait_loop = (intLastBranchTo == target && EmuConfig.Speedhacks.WaitLoop);
++		if constexpr (!CheckHooks && !CheckCache)
++		{
++			if (!wait_loop && target < branch_pc && intLastBranchTo == branch_pc - 4 &&
++				intLastBranchFrom > target && intLastBranchFrom < branch_pc &&
++				EmuConfig.Speedhacks.WaitLoop)
++			{
++				wait_loop = true;
++			}
++		}
++		if (wait_loop) [[unlikely]]
++		{
++			doBranchFinishSlow<CheckHooks, CheckCache>(target, branch_pc);
++			return;
++		}
++		intLastBranchFrom = branch_pc;
++		intLastBranchTo = target;
++		cpuRegs.pc = target;
++		cpuRegs.branch = 0;
++	}
++
++	// Inline the default cycle-rate/event path, tail-calling out for the rare
++	// slow cases so the hot path has no calls with live values and hence no
++	// callee-saved register spills.
++	const u32 cycle_scale = 2 - ((cpuRegs.CP0.n.Config >> 18) & 1);
++	const u32 scaled_cycles = cpuBlockCycles * cycle_scale + cpuBlockRem;
++	cpuBlockCycles = 0;
++	cpuBlockRem = 0;
++	if (EmuConfig.Speedhacks.EECycleRate != 0) [[unlikely]]
++	{
++		doBranchCycleRateSlow<CheckHooks, CheckCache>(scaled_cycles);
++		return;
++	}
++	const u32 scale_cycles = scaled_cycles >> 3;
++	cpuRegs.cycle += (scale_cycles < 1) ? 1 : scale_cycles;
++	cpuBlockRem = scaled_cycles & 0x7;
++	if (static_cast<s32>(static_cast<u32>(cpuRegs.cycle) - cpuRegs.nextEventCycle) >= 0) [[unlikely]]
++	{
++		doBranchEventCheckSlow();
++		return;
++	}
++	if (intExitExecution) [[unlikely]]
++		doBranchEventCheckSlow();
++}
++
++static void doBranch(u32 target)
++{
++	const vtlb_private::VTLBVirtual* const vmap = vtlb_private::vtlbdata.vmap;
++	if (!vtlb_private::need_cache_check)
++		doBranchCached<true, false>(target, vmap);
++	else
++		doBranchCached<true, true>(target, vmap);
++}
++
+ void intDoBranch(u32 target)
+ {
+ 	//Console.WriteLn("Interpreter Branch ");
+-	_doBranch_shared( target );
++	const vtlb_private::VTLBVirtual* const vmap = vtlb_private::vtlbdata.vmap;
++	if (!vtlb_private::need_cache_check)
++		_doBranch_shared<true, false>(target, vmap);
++	else
++		_doBranch_shared<true, true>(target, vmap);
+ 
+-	if( Cpu == &intCpu )
++	if (Cpu == &intCpu)
+ 	{
+-		intUpdateCPUCycles();
++		intUpdateCPUCyclesInline();
+ 		intEventTest();
+ 	}
+ }
+@@ -563,12 +1668,19 @@ static void intReset()
+ {
+ 	cpuRegs.branch = 0;
+ 	branch2 = 0;
++	intResetCPUCycles();
+ }
+ 
+ void intEventTest()
+ {
+-	// Perform counters, ints, and IOP updates:
+-	_cpuEventTest_Shared();
++	// On the interpreter every branch used to run the whole event test, even
++	// though the recompiler only does so when the cycle target is reached.
++	// Gate it the same way (signed 32-bit cycle compare, as in iBranchTest).
++	if (static_cast<s32>(static_cast<u32>(cpuRegs.cycle) - cpuRegs.nextEventCycle) >= 0)
++	{
++		// Perform counters, ints, and IOP updates:
++		_cpuEventTest_Shared();
++	}
+ 
+ 	if (intExitExecution)
+ 	{
+@@ -663,8 +1775,33 @@ static void intExecute()
+ 		}
+ 		else
+ 		{
+-			while (true)
+-				execI();
++			const vtlb_private::VTLBVirtual* const vmap = vtlb_private::vtlbdata.vmap;
++			if (!kernelreloadedHooksActive)
++			{
++				if (!vtlb_private::need_cache_check)
++				{
++					while (true)
++						execI_Inline<false, false>(vmap);
++				}
++				else
++				{
++					while (true)
++						execI_Inline<false, true>(vmap);
++				}
++			}
++			else
++			{
++				if (!vtlb_private::need_cache_check)
++				{
++					while (true)
++						execI_Inline<true, false>(vmap);
++				}
++				else
++				{
++					while (true)
++						execI_Inline<true, true>(vmap);
++				}
++			}
+ 		}
+ 	}
+ }
+diff --git a/pcsx2/Memory.cpp b/pcsx2/Memory.cpp
+index 163d3e3..160b909 100644
+--- a/pcsx2/Memory.cpp
++++ b/pcsx2/Memory.cpp
+@@ -1049,9 +1049,9 @@ void memSetPageAddr(u32 vaddr, u32 paddr)
+ 
+ }
+ 
+-void memSetPageAddrReadOnly(u32 vaddr)
++void memSetPageAddrReadOnly(u32 vaddr, u32 paddr)
+ {
+-	vtlb_VMapWriteProtected(vaddr, 0x1000);
++	vtlb_VMapWriteProtected(vaddr, paddr, 0x1000);
+ }
+ 
+ void memClearPageAddr(u32 vaddr)
+diff --git a/pcsx2/Memory.h b/pcsx2/Memory.h
+index 9cfb9ca..a00468a 100644
+--- a/pcsx2/Memory.h
++++ b/pcsx2/Memory.h
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ 
++#include "Config.h"
+ #include "vtlb.h"
+ #include "MemoryTypes.h"
+ #include "common/BitUtils.h"
+@@ -163,7 +164,7 @@ namespace SysMemory
+ extern void memSetKernelMode();
+ //extern void memSetSupervisorMode();
+ extern void memSetUserMode();
+-extern void memSetPageAddrReadOnly(u32 vaddr);
++extern void memSetPageAddrReadOnly(u32 vaddr, u32 paddr);
+ extern void memSetPageAddr(u32 vaddr, u32 paddr);
+ 
+ // kuseg is TLB-mapped except while Status.ERL = 1, when it is direct-mapped to
+@@ -180,15 +181,83 @@ extern bool memGetExtraMemMode();
+ extern void memSetExtraMemMode(bool mode);
+ extern void memMapVUmicro();
+ 
+-#define memRead8 vtlb_memRead<mem8_t>
+-#define memRead16 vtlb_memRead<mem16_t>
+-#define memRead32 vtlb_memRead<mem32_t>
+-#define memRead64 vtlb_memRead<mem64_t>
++// Inline the common direct-mapped fast path. The interpreter issues several
++// memory operations per instruction (fetch plus load/store), so the
++// out-of-line call and handler check on every access is significant.
++template <typename DataType>
++__fi DataType vtlb_memReadInline(u32 mem)
++{
++	auto vmv = vtlb_private::vtlbdata.vmap[mem >> vtlb_private::VTLB_PAGE_BITS];
++	if (!vmv.isHandler(mem) && !vtlb_private::need_cache_check)
++		return *reinterpret_cast<const DataType*>(vmv.assumePtr(mem));
++
++	return vtlb_memRead<DataType>(mem);
++}
++
++template <typename DataType>
++__fi void vtlb_memWriteInline(u32 mem, DataType data)
++{
++	auto vmv = vtlb_private::vtlbdata.vmap[mem >> vtlb_private::VTLB_PAGE_BITS];
++	if (!vmv.isHandler(mem) && !vtlb_private::write_protected[mem >> vtlb_private::VTLB_PAGE_BITS] &&
++		!vtlb_private::need_cache_check)
++	{
++		*reinterpret_cast<DataType*>(vmv.assumePtr(mem)) = data;
++		return;
++	}
++
++	vtlb_memWrite<DataType>(mem, data);
++}
+ 
+-#define memWrite8 vtlb_memWrite<mem8_t>
+-#define memWrite16 vtlb_memWrite<mem16_t>
+-#define memWrite32 vtlb_memWrite<mem32_t>
+-#define memWrite64 vtlb_memWrite<mem64_t>
++#define memRead8 vtlb_memReadInline<mem8_t>
++#define memRead16 vtlb_memReadInline<mem16_t>
++#define memRead32 vtlb_memReadInline<mem32_t>
++#define memRead64 vtlb_memReadInline<mem64_t>
++
++#define memWrite8 vtlb_memWriteInline<mem8_t>
++#define memWrite16 vtlb_memWriteInline<mem16_t>
++#define memWrite32 vtlb_memWriteInline<mem32_t>
++#define memWrite64 vtlb_memWriteInline<mem64_t>
++
++// Variants for the interpreter's inline loop, which caches the vmap pointer
++// across instructions. CheckCache is a compile-time constant so the common
++// (cache disabled) loop doesn't test the flag on every fetch/load/store.
++template <typename DataType, bool CheckCache>
++__fi DataType vtlb_memReadInlineCached(u32 mem, const vtlb_private::VTLBVirtual* vmap)
++{
++	if constexpr (CheckCache)
++	{
++		return vtlb_memRead<DataType>(mem);
++	}
++	else
++	{
++		const auto vmv = vmap[mem >> vtlb_private::VTLB_PAGE_BITS];
++		if (!vmv.isHandler(mem))
++			return *reinterpret_cast<const DataType*>(vmv.assumePtr(mem));
++
++		return vtlb_memRead<DataType>(mem);
++	}
++}
++
++template <typename DataType, bool CheckCache>
++__fi void vtlb_memWriteInlineCached(u32 mem, DataType data, const vtlb_private::VTLBVirtual* vmap)
++{
++	if constexpr (CheckCache)
++	{
++		vtlb_memWrite<DataType>(mem, data);
++	}
++	else
++	{
++		const u32 page = mem >> vtlb_private::VTLB_PAGE_BITS;
++		const auto vmv = vmap[page];
++		if (!vmv.isHandler(mem) && !vtlb_private::write_protected[page])
++		{
++			*reinterpret_cast<DataType*>(vmv.assumePtr(mem)) = data;
++			return;
++		}
++
++		vtlb_memWrite<DataType>(mem, data);
++	}
++}
+ 
+ static __fi void memRead128(u32 mem, mem128_t* out)
+ {
+diff --git a/pcsx2/R5900.cpp b/pcsx2/R5900.cpp
+index e3b6bcb..9dc996f 100644
+--- a/pcsx2/R5900.cpp
++++ b/pcsx2/R5900.cpp
+@@ -65,6 +65,7 @@ uptr g_argPtrs[kMaxArgs];
+ 
+ void cpuReset()
+ {
++	intResetCPUCycles();
+ 	std::memset(&cpuRegs, 0, sizeof(cpuRegs));
+ 	std::memset(&fpuRegs, 0, sizeof(fpuRegs));
+ 	std::memset(&tlb, 0, sizeof(tlb));
+@@ -275,6 +276,16 @@ static bool eeRead32(u32 va, u32* out);
+ // passed, so the cost when unused is one size()==0 check per instruction.
+ static std::vector<u32> s_kernelreloadedBreakpoints;
+ 
++static u32 s_kernelreloadedTraceStart = 0;
++static u32 s_kernelreloadedTraceEnd = 0;
++static int s_kernelreloadedTraceRemaining = 0;
++static u32 s_kernelreloadedTraceTrigger = 0;
++static bool s_kernelreloadedTraceTriggered = false;
++
++// Single fast-path gate checked once per interpreted instruction in execI().
++// Stays false unless -kload-break or -kload-trace-range armed something.
++bool kernelreloadedHooksActive = false;
++
+ void kernelreloadedSetBreakpoints(const char* addrListCsv)
+ {
+ 	s_kernelreloadedBreakpoints.clear();
+@@ -297,6 +308,7 @@ void kernelreloadedSetBreakpoints(const char* addrListCsv)
+ 			break;
+ 		pos = comma + 1;
+ 	}
++	kernelreloadedHooksActive = !s_kernelreloadedBreakpoints.empty() || s_kernelreloadedTraceRemaining > 0;
+ }
+ 
+ void kernelreloadedCheckBreakpoint(u32 pc)
+@@ -322,9 +334,6 @@ void kernelreloadedCheckBreakpoint(u32 pc)
+ // cover hundreds of instructions in sequence, where that cost would compound
+ // hundreds of times over for comparatively little extra information (the
+ // PC trajectory itself is the point, not the full GPR file at every step).
+-static u32 s_kernelreloadedTraceStart = 0;
+-static u32 s_kernelreloadedTraceEnd = 0;
+-static int s_kernelreloadedTraceRemaining = 0;
+ // kernelreloaded: trigger gate, added after the first real run of this
+ // feature showed why it's needed -- a 60,000-instruction budget exhausted
+ // by cycle 1.77s of a boot whose actual moment of interest was ~24s in.
+@@ -338,9 +347,6 @@ static int s_kernelreloadedTraceRemaining = 0;
+ // nothing and spending no budget) until that one specific PC is hit once,
+ // then active for the next maxHits instructions in range. 0 means no
+ // trigger -- active immediately, the original (now rarely useful) behavior.
+-static u32 s_kernelreloadedTraceTrigger = 0;
+-static bool s_kernelreloadedTraceTriggered = false;
+-
+ void kernelreloadedSetTraceRange(const char* spec)
+ {
+ 	s_kernelreloadedTraceStart = 0;
+@@ -348,6 +354,7 @@ void kernelreloadedSetTraceRange(const char* spec)
+ 	s_kernelreloadedTraceRemaining = 0;
+ 	s_kernelreloadedTraceTrigger = 0;
+ 	s_kernelreloadedTraceTriggered = false;
++	kernelreloadedHooksActive = !s_kernelreloadedBreakpoints.empty();
+ 	if (!spec)
+ 		return;
+ 
+@@ -379,6 +386,7 @@ void kernelreloadedSetTraceRange(const char* spec)
+ 	// No trigger given means "active from the start" -- same as marking it
+ 	// already triggered.
+ 	s_kernelreloadedTraceTriggered = (s_kernelreloadedTraceTrigger == 0);
++	kernelreloadedHooksActive = !s_kernelreloadedBreakpoints.empty() || s_kernelreloadedTraceRemaining > 0;
+ 
+ 	Console.WriteLn("kernelreloaded: trace range armed 0x%08x-0x%08x, %d instructions%s",
+ 		s_kernelreloadedTraceStart, s_kernelreloadedTraceEnd, s_kernelreloadedTraceRemaining,
+@@ -410,6 +418,8 @@ void kernelreloadedCheckTraceRange(u32 pc)
+ 		text = "<unmapped>";
+ 
+ 	s_kernelreloadedTraceRemaining--;
++	if (s_kernelreloadedTraceRemaining == 0 && s_kernelreloadedBreakpoints.empty())
++		kernelreloadedHooksActive = false;
+ 	Console.WriteLn("  RANGE %08x: %s%s", pc, text.c_str(),
+ 		s_kernelreloadedTraceRemaining == 0 ? " (trace range exhausted)" : "");
+ }
+diff --git a/pcsx2/R5900.h b/pcsx2/R5900.h
+index b4ff918..df9942d 100644
+--- a/pcsx2/R5900.h
++++ b/pcsx2/R5900.h
+@@ -283,6 +283,7 @@ static fpuRegisters& fpuRegs = _cpuRegistersPack.fpuRegs;
+ extern bool eeEventTestIsActive;
+ 
+ void intUpdateCPUCycles();
++void intResetCPUCycles();
+ void intEventTest();
+ void intSetBranch();
+ 
+@@ -412,6 +413,7 @@ extern void cpuSetNextEvent( u32 startCycle, s32 delta );
+ // QtHost.cpp), independent of the stock CBreakPoints/PCSX2_DEVBUILD
+ // machinery so it works in a plain release build. Set once from the CLI
+ // parser; checked every instruction from Interpreter.cpp's execI().
++extern bool kernelreloadedHooksActive;
+ extern void kernelreloadedSetBreakpoints(const char* addrListCsv);
+ extern void kernelreloadedCheckBreakpoint(u32 pc);
+ 
+diff --git a/pcsx2/R5900OpcodeImpl.cpp b/pcsx2/R5900OpcodeImpl.cpp
+index 6932d02..3591b22 100644
+--- a/pcsx2/R5900OpcodeImpl.cpp
++++ b/pcsx2/R5900OpcodeImpl.cpp
+@@ -62,16 +62,6 @@ static __fi bool _add32_Overflow( s32 x, s32 y, s64 &ret )
+ }
+ 
+ 
+-const R5900::OPCODE& R5900::GetCurrentInstruction()
+-{
+-	const OPCODE* opcode = &R5900::OpcodeTables::tbl_Standard[_Opcode_];
+-
+-	while( opcode->getsubclass != NULL )
+-		opcode = &opcode->getsubclass(cpuRegs.code);
+-
+-	return *opcode;
+-}
+-
+ const R5900::OPCODE& R5900::GetInstruction(u32 op)
+ {
+ 	const OPCODE* opcode = &R5900::OpcodeTables::tbl_Standard[op >> 26];
+@@ -573,7 +563,7 @@ void DSRLV(){ if (!_Rd_) return; cpuRegs.GPR.r[_Rd_].UD[0] = (u64)(cpuRegs.GPR.r
+ //    exceptions, since the lower bits of the address are used to determine the portions
+ //    of the address/register operations.
+ 
+-__noinline static void RaiseAddressError(u32 addr, bool store)
++__noinline void RaiseAddressError(u32 addr, bool store)
+ {
+ 	// Actually deliver it. The exception codes have always been defined
+ 	// (EXC_CODE_AdEL / EXC_CODE_AdES); nothing ever raised them.
+diff --git a/pcsx2/R5900OpcodeTables.cpp b/pcsx2/R5900OpcodeTables.cpp
+index 3644483..55ed0f7 100644
+--- a/pcsx2/R5900OpcodeTables.cpp
++++ b/pcsx2/R5900OpcodeTables.cpp
+@@ -502,7 +502,7 @@ namespace R5900
+ 			Unknown,       SWC1,          Unknown,       Unknown, Unknown,       Unknown, SQC2,  SD
+ 		};
+ 
+-		static const OPCODE tbl_Special[64] =
++		const OPCODE tbl_Special[64] =
+ 		{
+ 			SLL,      Unknown,  SRL,      SRA,      SLLV,    Unknown, SRLV,    SRAV,
+ 			JR,       JALR,     MOVZ,     MOVN,     SYSCALL, BREAK,   Unknown, SYNC,
+@@ -514,14 +514,14 @@ namespace R5900
+ 			DSLL,     Unknown,  DSRL,     DSRA,     DSLL32,  Unknown, DSRL32,  DSRA32
+ 		};
+ 
+-		static const OPCODE tbl_RegImm[32] = {
++		const OPCODE tbl_RegImm[32] = {
+ 			BLTZ,   BGEZ,   BLTZL,      BGEZL,   Unknown, Unknown, Unknown, Unknown,
+ 			TGEI,   TGEIU,  TLTI,       TLTIU,   TEQI,    Unknown, TNEI,    Unknown,
+ 			BLTZAL, BGEZAL, BLTZALL,    BGEZALL, Unknown, Unknown, Unknown, Unknown,
+ 			MTSAB,  MTSAH , Unknown,    Unknown, Unknown, Unknown, Unknown, Unknown,
+ 		};
+ 
+-		static const OPCODE tbl_MMI[64] =
++		const OPCODE tbl_MMI[64] =
+ 		{
+ 			MADD,               MADDU,           MMI_Unknown,          MMI_Unknown,          PLZCW,            MMI_Unknown,       MMI_Unknown,          MMI_Unknown,
+ 			MMI0,      MMI2,   MMI_Unknown,          MMI_Unknown,          MMI_Unknown,      MMI_Unknown,       MMI_Unknown,          MMI_Unknown,
+@@ -533,7 +533,7 @@ namespace R5900
+ 			MMI_Unknown,        MMI_Unknown,     MMI_Unknown,          MMI_Unknown,          PSLLW,            MMI_Unknown,       PSRLW,                PSRAW,
+ 		};
+ 
+-		static const OPCODE tbl_MMI0[32] =
++		const OPCODE tbl_MMI0[32] =
+ 		{
+ 			PADDW,         PSUBW,         PCGTW,          PMAXW,
+ 			PADDH,         PSUBH,         PCGTH,          PMAXH,
+@@ -545,7 +545,7 @@ namespace R5900
+ 			MMI_Unknown,   MMI_Unknown,   PEXT5,          PPAC5,
+ 		};
+ 
+-		static const OPCODE tbl_MMI1[32] =
++		const OPCODE tbl_MMI1[32] =
+ 		{
+ 			MMI_Unknown,   PABSW,         PCEQW,         PMINW,
+ 			PADSBH,        PABSH,         PCEQH,         PMINH,
+@@ -558,7 +558,7 @@ namespace R5900
+ 		};
+ 
+ 
+-		static const OPCODE tbl_MMI2[32] =
++		const OPCODE tbl_MMI2[32] =
+ 		{
+ 			PMADDW,        MMI_Unknown,   PSLLVW,        PSRLVW,
+ 			PMSUBW,        MMI_Unknown,   MMI_Unknown,   MMI_Unknown,
+@@ -570,7 +570,7 @@ namespace R5900
+ 			PMULTH,        PDIVBW,        PEXEW,         PROT3W,
+ 		};
+ 
+-		static const OPCODE tbl_MMI3[32] =
++		const OPCODE tbl_MMI3[32] =
+ 		{
+ 			PMADDUW,       MMI_Unknown,   MMI_Unknown,   PSRAVW,
+ 			MMI_Unknown,   MMI_Unknown,   MMI_Unknown,   MMI_Unknown,
+@@ -582,7 +582,7 @@ namespace R5900
+ 			MMI_Unknown,   MMI_Unknown,   PEXCW,         MMI_Unknown,
+ 		};
+ 
+-		static const OPCODE tbl_COP0[32] =
++		const OPCODE tbl_COP0[32] =
+ 		{
+ 			MFC0,         COP0_Unknown, COP0_Unknown, COP0_Unknown, MTC0,         COP0_Unknown, COP0_Unknown, COP0_Unknown,
+ 			COP0_BC0, COP0_Unknown, COP0_Unknown, COP0_Unknown, COP0_Unknown, COP0_Unknown, COP0_Unknown, COP0_Unknown,
+@@ -590,7 +590,7 @@ namespace R5900
+ 			COP0_Unknown, COP0_Unknown, COP0_Unknown, COP0_Unknown, COP0_Unknown, COP0_Unknown, COP0_Unknown, COP0_Unknown,
+ 		};
+ 
+-		static const OPCODE tbl_COP0_BC0[32] =
++		const OPCODE tbl_COP0_BC0[32] =
+ 		{
+ 			BC0F,         BC0T,         BC0FL,        BC0TL,        COP0_Unknown, COP0_Unknown, COP0_Unknown, COP0_Unknown,
+ 			COP0_Unknown, COP0_Unknown, COP0_Unknown, COP0_Unknown, COP0_Unknown, COP0_Unknown, COP0_Unknown, COP0_Unknown,
+@@ -598,7 +598,7 @@ namespace R5900
+ 			COP0_Unknown, COP0_Unknown, COP0_Unknown, COP0_Unknown, COP0_Unknown, COP0_Unknown, COP0_Unknown, COP0_Unknown,
+ 		};
+ 
+-		static const OPCODE tbl_COP0_C0[64] =
++		const OPCODE tbl_COP0_C0[64] =
+ 		{
+ 			COP0_Unknown, TLBR,         TLBWI,        COP0_Unknown, COP0_Unknown, COP0_Unknown, TLBWR,        COP0_Unknown,
+ 			TLBP,         COP0_Unknown, COP0_Unknown, COP0_Unknown, COP0_Unknown, COP0_Unknown, COP0_Unknown, COP0_Unknown,
+@@ -610,7 +610,7 @@ namespace R5900
+ 			EI,           DI,           COP0_Unknown, COP0_Unknown, COP0_Unknown, COP0_Unknown, COP0_Unknown, COP0_Unknown
+ 		};
+ 
+-		static const OPCODE tbl_COP1[32] =
++		const OPCODE tbl_COP1[32] =
+ 		{
+ 			MFC1,         COP1_Unknown, CFC1,         COP1_Unknown, MTC1,         COP1_Unknown, CTC1,         COP1_Unknown,
+ 			COP1_BC1, COP1_Unknown, COP1_Unknown, COP1_Unknown, COP1_Unknown, COP1_Unknown, COP1_Unknown, COP1_Unknown,
+@@ -618,7 +618,7 @@ namespace R5900
+ 			COP1_Unknown, COP1_Unknown, COP1_Unknown, COP1_Unknown, COP1_Unknown, COP1_Unknown, COP1_Unknown, COP1_Unknown,
+ 		};
+ 
+-		static const OPCODE tbl_COP1_BC1[32] =
++		const OPCODE tbl_COP1_BC1[32] =
+ 		{
+ 			BC1F,         BC1T,         BC1FL,        BC1TL,        COP1_Unknown, COP1_Unknown, COP1_Unknown, COP1_Unknown,
+ 			COP1_Unknown, COP1_Unknown, COP1_Unknown, COP1_Unknown, COP1_Unknown, COP1_Unknown, COP1_Unknown, COP1_Unknown,
+@@ -626,7 +626,7 @@ namespace R5900
+ 			COP1_Unknown, COP1_Unknown, COP1_Unknown, COP1_Unknown, COP1_Unknown, COP1_Unknown, COP1_Unknown, COP1_Unknown,
+ 		};
+ 
+-		static const OPCODE tbl_COP1_S[64] =
++		const OPCODE tbl_COP1_S[64] =
+ 		{
+ 			ADD_S,       SUB_S,       MUL_S,       DIV_S,       SQRT_S,      ABS_S,       MOV_S,       NEG_S,
+ 			COP1_Unknown,COP1_Unknown,COP1_Unknown,COP1_Unknown,COP1_Unknown,COP1_Unknown,COP1_Unknown,COP1_Unknown,
+@@ -638,7 +638,7 @@ namespace R5900
+ 			COP1_Unknown,COP1_Unknown,COP1_Unknown,COP1_Unknown,COP1_Unknown,COP1_Unknown,COP1_Unknown,COP1_Unknown,
+ 		};
+ 
+-		static const OPCODE tbl_COP1_W[64] =
++		const OPCODE tbl_COP1_W[64] =
+ 		{
+ 			COP1_Unknown,COP1_Unknown,COP1_Unknown,COP1_Unknown,COP1_Unknown,COP1_Unknown,COP1_Unknown,COP1_Unknown,
+ 			COP1_Unknown,COP1_Unknown,COP1_Unknown,COP1_Unknown,COP1_Unknown,COP1_Unknown,COP1_Unknown,COP1_Unknown,
+@@ -682,6 +682,12 @@ namespace R5900
+ 	}
+ }	// end namespace R5900
+ 
++
++const R5900::OPCODE& R5900::GetCurrentInstruction()
++{
++	return GetCurrentInstructionFast(cpuRegs.code);
++}
++
+ void (*Int_COP2PrintTable[32])() = {
+     COP2_Unknown, QMFC2,        CFC2,         COP2_Unknown, COP2_Unknown, QMTC2,        CTC2,         COP2_Unknown,
+     COP2_BC2,     COP2_Unknown, COP2_Unknown, COP2_Unknown, COP2_Unknown, COP2_Unknown, COP2_Unknown, COP2_Unknown,
+diff --git a/pcsx2/R5900OpcodeTables.h b/pcsx2/R5900OpcodeTables.h
+index 7816a3f..6ad5b06 100644
+--- a/pcsx2/R5900OpcodeTables.h
++++ b/pcsx2/R5900OpcodeTables.h
+@@ -157,24 +157,71 @@ namespace R5900
+ 		using ::R5900::OPCODE;
+ 
+ 		extern const OPCODE tbl_Standard[64];
++		extern const OPCODE tbl_Special[64];
++		extern const OPCODE tbl_RegImm[32];
++		extern const OPCODE tbl_MMI[64];
++		extern const OPCODE tbl_MMI0[32];
++		extern const OPCODE tbl_MMI1[32];
++		extern const OPCODE tbl_MMI2[32];
++		extern const OPCODE tbl_MMI3[32];
++		extern const OPCODE tbl_COP0[32];
++		extern const OPCODE tbl_COP0_BC0[32];
++		extern const OPCODE tbl_COP0_C0[64];
++		extern const OPCODE tbl_COP1[32];
++		extern const OPCODE tbl_COP1_BC1[32];
++		extern const OPCODE tbl_COP1_S[64];
++		extern const OPCODE tbl_COP1_W[64];
++	}
+ 
+-		/*extern const OPCODE Standard[64];
+-		extern const OPCODE Special[64];
+-		extern const OPCODE RegImm[32];
+-		extern const OPCODE MMI[64];
+-		extern const OPCODE MMI0[32];
+-		extern const OPCODE MMI1[32];
+-		extern const OPCODE MMI2[32];
+-		extern const OPCODE MMI3[32];
+-
+-		extern const OPCODE COP0[32];
+-		extern const OPCODE COP0_BC0[32];
+-		extern const OPCODE COP0_C0[64];
+-
+-		extern const OPCODE COP1[32];
+-		extern const OPCODE COP1_BC1[32];
+-		extern const OPCODE COP1_S[64];
+-		extern const OPCODE COP1_W[64];*/
++	// Inline opcode resolution for the interpreter's per-instruction dispatch.
++	// Equivalent to walking OPCODE::getsubclass, but without the indirect
++	// calls and reference returns on every instruction.
++	__fi inline const OPCODE& GetCurrentInstructionFast(u32 op)
++	{
++		using namespace OpcodeTables;
++
++		switch (op >> 26)
++		{
++			case 0x00: // SPECIAL
++				return tbl_Special[op & 0x3F];
++			case 0x01: // REGIMM
++				return tbl_RegImm[(op >> 16) & 0x1F];
++			case 0x10: // COP0
++			{
++				const u32 rs = (op >> 21) & 0x1F;
++				if (rs == 8)
++					return tbl_COP0_BC0[(op >> 16) & 0x03];
++				if (rs == 16)
++					return tbl_COP0_C0[op & 0x3F];
++				return tbl_COP0[rs];
++			}
++			case 0x11: // COP1
++			{
++				const u32 rs = (op >> 21) & 0x1F;
++				if (rs == 8)
++					return tbl_COP1_BC1[(op >> 16) & 0x1F];
++				if (rs == 16)
++					return tbl_COP1_S[op & 0x3F];
++				if (rs == 20)
++					return tbl_COP1_W[op & 0x3F];
++				return tbl_COP1[rs];
++			}
++			case 0x1C: // MMI
++			{
++				const u32 funct = op & 0x3F;
++				if (funct == 8)
++					return tbl_MMI0[(op >> 6) & 0x1F];
++				if (funct == 9)
++					return tbl_MMI2[(op >> 6) & 0x1F];
++				if (funct == 0x28)
++					return tbl_MMI1[(op >> 6) & 0x1F];
++				if (funct == 0x29)
++					return tbl_MMI3[(op >> 6) & 0x1F];
++				return tbl_MMI[funct];
++			}
++			default:
++				return tbl_Standard[op >> 26];
++		}
+ 	}
+ 
+ 	namespace Opcodes
+diff --git a/pcsx2/VMManager.cpp b/pcsx2/VMManager.cpp
+index cb476e5..fadd2d3 100644
+--- a/pcsx2/VMManager.cpp
++++ b/pcsx2/VMManager.cpp
+@@ -2944,6 +2944,7 @@ void VMManager::CheckForCPUConfigChanges(const Pcsx2Config& old_config)
+ 	FPControlRegister::SetCurrent(EmuConfig.Cpu.FPUFPCR);
+ 	Internal::ClearCPUExecutionCaches();
+ 	memBindConditionalHandlers();
++	vtlb_UpdateCpuConfig();
+ 
+ 	if (EmuConfig.Cpu.Recompiler.EnableFastmem != old_config.Cpu.Recompiler.EnableFastmem)
+ 		vtlb_ResetFastmem();
+diff --git a/pcsx2/vtlb.cpp b/pcsx2/vtlb.cpp
+index 94d9248..ba4f472 100644
+--- a/pcsx2/vtlb.cpp
++++ b/pcsx2/vtlb.cpp
+@@ -47,8 +47,18 @@ using namespace vtlb_private;
+ namespace vtlb_private
+ {
+ 	alignas(64) MapData vtlbdata;
++
++	// Interpreter fast path for write-protected mappings (EntryLo.D = 0).
++	// A read-only page is mapped directly in vmap so instruction fetches and
++	// loads take the normal fast path; this flag makes stores raise TLB
++	// Modified before touching memory. Only used while the EE interpreter is
++	// active (see vtlb_VMapWriteProtected).
++	alignas(64) u8 write_protected[VTLB_VMAP_ITEMS];
++	bool need_cache_check = false;
+ } // namespace vtlb_private
+ 
++static __ri void vtlb_Modified(u32 addr);
++
+ static vtlbHandler vtlbHandlerCount = 0;
+ 
+ static vtlbHandler DefaultPhyHandler;
+@@ -253,6 +263,12 @@ void vtlb_memWrite(u32 addr, DataType data)
+ 
+ 	if (!vmv.isHandler(addr))
+ 	{
++		if (write_protected[addr >> VTLB_PAGE_BITS])
++		{
++			vtlb_Modified(addr);
++			return;
++		}
++
+ 		if (!CHECK_EEREC)
+ 		{
+ 			if (CHECK_CACHE && CheckCache(addr))
+@@ -292,6 +308,12 @@ void TAKES_R128 vtlb_memWrite128(u32 mem, r128 value)
+ 
+ 	if (!vmv.isHandler(mem))
+ 	{
++		if (write_protected[mem >> VTLB_PAGE_BITS])
++		{
++			vtlb_Modified(mem);
++			return;
++		}
++
+ 		if (!CHECK_EEREC)
+ 		{
+ 			if (CHECK_CACHE && CheckCache(mem))
+@@ -1243,6 +1265,7 @@ void vtlb_VMap(u32 vaddr, u32 paddr, u32 size)
+ 			vmv = VTLBVirtual(vtlbdata.pmap[paddr >> VTLB_PAGE_BITS], paddr, vaddr);
+ 
+ 		vtlbdata.vmap[vaddr >> VTLB_PAGE_BITS] = vmv;
++		write_protected[vaddr >> VTLB_PAGE_BITS] = 0;
+ 		if (vtlbdata.ppmap)
+ 		{
+ 			if (!(vaddr & 0x80000000)) // those address are already physical don't change them
+@@ -1280,26 +1303,75 @@ void vtlb_VMapBuffer(u32 vaddr, void* buffer, u32 size)
+ 	while (size > 0)
+ 	{
+ 		vtlbdata.vmap[vaddr >> VTLB_PAGE_BITS] = VTLBVirtual::fromPointer(bu8, vaddr);
++		write_protected[vaddr >> VTLB_PAGE_BITS] = 0;
+ 		vaddr += VTLB_PAGE_SIZE;
+ 		bu8 += VTLB_PAGE_SIZE;
+ 		size -= VTLB_PAGE_SIZE;
+ 	}
+ }
+ 
+-void vtlb_VMapWriteProtected(u32 vaddr, u32 size)
++void vtlb_VMapWriteProtected(u32 vaddr, u32 paddr, u32 size)
+ {
+ 	verify(0 == (vaddr & VTLB_PAGE_MASK));
++	verify(0 == (paddr & VTLB_PAGE_MASK));
+ 	verify(0 == (size & VTLB_PAGE_MASK) && size > 0);
+ 
+-	// Fastmem hands stores straight to host memory with no handler in the way,
+-	// so a page that must trap on write cannot have a fastmem mapping.
+-	vtlb_RemoveFastmemMappings(vaddr, size);
++	if (CHECK_EEREC)
++	{
++		// Fastmem hands stores straight to host memory with no handler in the way,
++		// so a page that must trap on write cannot have a fastmem mapping.
++		vtlb_RemoveFastmemMappings(vaddr, size);
+ 
++		while (size > 0)
++		{
++			vtlbdata.vmap[vaddr >> VTLB_PAGE_BITS] =
++				VTLBVirtual(VTLBPhysical::fromHandler(WriteProtectedVirtHandler), vaddr, vaddr);
++			write_protected[vaddr >> VTLB_PAGE_BITS] = 0;
++			vaddr += VTLB_PAGE_SIZE;
++			size -= VTLB_PAGE_SIZE;
++		}
++		return;
++	}
++
++	// Interpreter: keep the page mapped directly so reads and instruction
++	// fetches stay on the normal vmap fast path, and mark it so stores take
++	// the TLB Modified exception before writing. The old handler mapping sent
++	// every load through vtlb_WriteProtectedSource(), which linearly scanned
++	// all 48 TLB entries -- catastrophic for read-only code pages.
+ 	while (size > 0)
+ 	{
+-		vtlbdata.vmap[vaddr >> VTLB_PAGE_BITS] =
+-			VTLBVirtual(VTLBPhysical::fromHandler(WriteProtectedVirtHandler), vaddr, vaddr);
++		VTLBVirtual vmv;
++		if (paddr >= VTLB_PMAP_SZ)
++		{
++			vmv = VTLBVirtual(VTLBPhysical::fromHandler(UnmappedPhyHandler), paddr, vaddr);
++		}
++		else
++		{
++			const VTLBPhysical& pm = vtlbdata.pmap[paddr >> VTLB_PAGE_BITS];
++			if (pm.isHandler())
++			{
++				// Non-RAM mappings have no direct host pointer to read from;
++				// keep the handler path for those rare write-protected pages.
++				vtlbdata.vmap[vaddr >> VTLB_PAGE_BITS] =
++					VTLBVirtual(VTLBPhysical::fromHandler(WriteProtectedVirtHandler), vaddr, vaddr);
++				write_protected[vaddr >> VTLB_PAGE_BITS] = 0;
++				vaddr += VTLB_PAGE_SIZE;
++				paddr += VTLB_PAGE_SIZE;
++				size -= VTLB_PAGE_SIZE;
++				continue;
++			}
++			vmv = VTLBVirtual(pm, paddr, vaddr);
++		}
++
++		vtlbdata.vmap[vaddr >> VTLB_PAGE_BITS] = vmv;
++		write_protected[vaddr >> VTLB_PAGE_BITS] = 1;
++		if (vtlbdata.ppmap)
++		{
++			if (!(vaddr & 0x80000000))
++				vtlbdata.ppmap[vaddr >> VTLB_PAGE_BITS] = paddr & ~VTLB_PAGE_MASK;
++		}
+ 		vaddr += VTLB_PAGE_SIZE;
++		paddr += VTLB_PAGE_SIZE;
+ 		size -= VTLB_PAGE_SIZE;
+ 	}
+ }
+@@ -1314,16 +1386,24 @@ void vtlb_VMapUnmap(u32 vaddr, u32 size)
+ 	while (size > 0)
+ 	{
+ 		vtlbdata.vmap[vaddr >> VTLB_PAGE_BITS] = VTLBVirtual(VTLBPhysical::fromHandler(UnmappedVirtHandler), vaddr, vaddr);
++		write_protected[vaddr >> VTLB_PAGE_BITS] = 0;
+ 		vaddr += VTLB_PAGE_SIZE;
+ 		size -= VTLB_PAGE_SIZE;
+ 	}
+ }
+ 
+ // vtlb_Init -- Clears vtlb handlers and memory mappings.
++void vtlb_UpdateCpuConfig()
++{
++	vtlb_private::need_cache_check = (!CHECK_EEREC && CHECK_CACHE);
++}
++
+ void vtlb_Init()
+ {
++	vtlb_UpdateCpuConfig();
+ 	vtlbHandlerCount = 0;
+ 	std::memset(vtlbdata.RWFT, 0, sizeof(vtlbdata.RWFT));
++	std::memset(&vtlb_private::write_protected, 0, sizeof(vtlb_private::write_protected));
+ 
+ #define VTLB_BuildUnmappedHandler(baseName) \
+ 	baseName##ReadSm<mem8_t>, baseName##ReadSm<mem16_t>, baseName##ReadSm<mem32_t>, \
+diff --git a/pcsx2/vtlb.h b/pcsx2/vtlb.h
+index 7fec2ff..3c89269 100644
+--- a/pcsx2/vtlb.h
++++ b/pcsx2/vtlb.h
+@@ -70,7 +70,7 @@ extern void vtlb_DynV2P();
+ //virtual mappings
+ extern void vtlb_VMap(u32 vaddr,u32 paddr,u32 sz);
+ extern void vtlb_VMapBuffer(u32 vaddr,void* buffer,u32 sz);
+-extern void vtlb_VMapWriteProtected(u32 vaddr,u32 sz);
++extern void vtlb_VMapWriteProtected(u32 vaddr, u32 paddr, u32 sz);
+ extern void vtlb_VMapUnmap(u32 vaddr,u32 sz);
+ extern bool vtlb_ResolveFastmemMapping(uptr* addr);
+ extern bool vtlb_GetGuestAddress(uptr host_addr, u32* guest_addr);
+@@ -116,6 +116,8 @@ extern void vtlb_DynGenWrite_Const(u32 bits, bool xmm, u32 addr_const, int value
+ 
+ extern void vtlb_DynGenDispatchers();
+ 
++extern void vtlb_UpdateCpuConfig();
++
+ namespace vtlb_private
+ {
+ 	static const uint VTLB_PAGE_BITS = 12;
+@@ -208,6 +210,15 @@ namespace vtlb_private
+ 
+ 	alignas(64) extern MapData vtlbdata;
+ 
++	// Set for pages the guest mapped read-only (EntryLo.D = 0) while the
++	// interpreter is active. Checked by the inline store fast path.
++	alignas(64) extern u8 write_protected[VTLB_VMAP_ITEMS];
++
++	// True only when the EE cache should intercept interpreter memory accesses
++	// (interpreter active with EnableEECache set). Cached from EmuConfig by
++	// vtlb_UpdateCpuConfig() so the inline fast paths avoid re-reading it.
++	extern bool need_cache_check;
++
+ 	inline void *VTLBVirtual::assumeHandlerGetRaw(int index, bool write) const
+ 	{
+ 		return vtlbdata.RWFT[index][write][assumeHandlerGetID()];
+-- 
+2.55.0
+

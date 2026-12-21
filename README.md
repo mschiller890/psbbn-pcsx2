@@ -6,7 +6,7 @@ This project is built on [CosmicScale's PSBBN Definitive Project](https://github
 
 ## Status
 
-- **PSBBN** boots and runs in **WhiteRhino** with the EE interpreter and the included DEV9 patch.
+- **PSBBN** boots and runs in **WhiteRhino** with the EE interpreter and the included patches, reaching ~60 FPS instead of the interpreter's original ~15 FPS.
 - **HOSDMenu** runs in **stock PCSX2 2.8.2**.
 - Stock PCSX2 cannot boot PSBBN because it lacks the full EE TLB/MMU emulation that PSBBN's Linux kernel needs, and PCSX2's BIOS boot does not execute the OSDMenu MBR from the HDD. Both are handled here by booting the installed ELFs directly.
 - PSBBN's menus, online channels, media playback, and suspend/resume have not been exhaustively tested under emulation.
@@ -16,19 +16,23 @@ This project is built on [CosmicScale's PSBBN Definitive Project](https://github
 
 - **Linux x86_64** with `sudo`, loop-device support, and the dependencies used by PSBBN Definitive Project (the installer can install missing packages via its Setup script).
 - **PCSX2 2.8.2** for HOSDMenu.
-- **WhiteRhino** (`whiterhino` branch) with the patch in this repository for PSBBN.
+- **WhiteRhino** (`whiterhino` branch) with the patches in this repository for PSBBN.
 - A PS2 BIOS dump from a console you own.
 - Disk space for a **32 GiB sparse HDD image**. The file is sparse, so it only uses space as data is written.
 - Tested on Ubuntu 26.10 x86_64 with PCSX2 2.8.2 and a locally built WhiteRhino.
 
-## 1. Build WhiteRhino with the DEV9 fix
+## 1. Build WhiteRhino with the patches
 
-PSBBN needs a WhiteRhino build containing the DEV9 large-DMA FIFO fix from [`patches/whiterhino-dev9-large-dma.patch`](patches/whiterhino-dev9-large-dma.patch). Without it, ATA transfers larger than the 8 KB SPEED FIFO never complete and PSBBN stalls during boot.
+PSBBN needs a WhiteRhino build containing these patches:
+
+- [`patches/whiterhino-dev9-large-dma.patch`](patches/whiterhino-dev9-large-dma.patch) fixes the DEV9 large-DMA FIFO so ATA transfers larger than the 8 KB SPEED FIFO complete instead of stalling during boot.
+- [`patches/whiterhino-ee-interpreter.patch`](patches/whiterhino-ee-interpreter.patch) optimizes the EE interpreter paths used by PSBBN and PS2 Linux, raising emulation from roughly 15 FPS to ~60 FPS without changing instruction semantics.
 
 ```bash
 git clone --branch whiterhino https://github.com/Arawn-Davies/whiterhino.git
 cd whiterhino
 git apply /path/to/psbbn-pcsx2/patches/whiterhino-dev9-large-dma.patch
+git apply /path/to/psbbn-pcsx2/patches/whiterhino-ee-interpreter.patch
 ```
 
 Then build WhiteRhino the same way as PCSX2. See [PCSX2's build documentation](https://pcsx2.net/docs/contributing/) for the required system packages; a typical Ninja build is:
@@ -98,7 +102,7 @@ The Main Menu also exposes these as:
 pcsx2-qt -elf osdboot.elf -gameargs "-dev9=NICHDD"
 ```
 
-The **EE Recompiler is not enabled** notification and the missing `patches.zip` warning are expected when booting PSBBN this way and can be ignored.
+The **EE Recompiler is not enabled** notification and the missing `patches.zip` warning are expected when booting PSBBN this way and can be ignored. If PSBBN shows “An error has occurred.” during startup, dismiss it with Circle/Back; the dialog comes from its boot-time network check when no online connection is available.
 
 ## Configuration and environment variables
 
@@ -129,6 +133,7 @@ Use **q** in the Main Menu to exit and detach the loop device before copying or 
 - `scripts/helper/device.sh` and installer updates for loop/NVMe/MMC partition naming and `PSBBN_DEVICE` targeting.
 - On-the-fly generation of the PCSX2-compatible `OSDSYS_A.XLF`.
 - `patches/whiterhino-dev9-large-dma.patch`: fixes `DEV9runFIFO()` in WhiteRhino so DMA8 transfers larger than the 8 KB SPEED FIFO complete and raise their DMA interrupt.
+- `patches/whiterhino-ee-interpreter.patch`: optimizes the WhiteRhino EE interpreter so PSBBN and PS2 Linux run at ~60 FPS instead of ~15 FPS.
 
 ## Credits and license
 
