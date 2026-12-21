@@ -39,6 +39,7 @@ VMC_ICON_DIR="${ICONS_DIR}/ico/vmc"
 SCRIPTS_DIR="${TOOLKIT_PATH}/scripts"
 . "${SCRIPTS_DIR}/platform/load.sh"
 HELPER_DIR="${SCRIPTS_DIR}/helper"
+. "${HELPER_DIR}/device.sh"
 ASSETS_DIR="${SCRIPTS_DIR}/assets"
 LANG_DIR="${ASSETS_DIR}/lang"
 POPS_DIR="${SCRIPTS_DIR}/tmp/POPS"
@@ -383,23 +384,25 @@ UNMOUNT_OPL() {
 }
 
 MOUNT_OPL() {
+    local opl_part
+    opl_part=$(psbbn_partition_node "$DEVICE" 3)
     echo "Mounting OPL partition..." >> "${LOG_FILE}" 2>&1
     mkdir -p "${OPL}" 2>>"${LOG_FILE}" || {
         echo "[X] Error: Failed to create ${OPL}." >> "${LOG_FILE}"
         error_msg "Error" "${UI_TEXT[ERROR_CREATE]} ${OPL}"
     }
 
-    sudo mount -o uid=$UID,gid=$(id -g) ${DEVICE}3 "${OPL}" >> "${LOG_FILE}" 2>&1
+    sudo mount -o uid=$UID,gid=$(id -g) "$opl_part" "${OPL}" >> "${LOG_FILE}" 2>&1
 
     # Handle possibility host system's `mount` is using Fuse
     if [ $? -ne 0 ] && hash mount.exfat-fuse; then
         echo "Attempting to use exfat.fuse..." >> "${LOG_FILE}"
-        sudo mount.exfat-fuse -o uid=$UID,gid=$(id -g) ${DEVICE}3 "${OPL}" >> "${LOG_FILE}" 2>&1
+        sudo mount.exfat-fuse -o uid=$UID,gid=$(id -g) "$opl_part" "${OPL}" >> "${LOG_FILE}" 2>&1
     fi
 
     if [ $? -ne 0 ]; then
-        echo "[X] Error: Failed to mount ${DEVICE}3" >> "${LOG_FILE}"
-        error_msg "Error" "${UI_TEXT[ERROR_MOUNT_2]} ${DEVICE}3"
+        echo "[X] Error: Failed to mount $opl_part" >> "${LOG_FILE}"
+        error_msg "Error" "${UI_TEXT[ERROR_MOUNT_2]} $opl_part"
     fi
 
     # Create necessary folders if they don't exist
@@ -2901,7 +2904,7 @@ echo >> "${LOG_FILE}"
 
 SPLASH
 
-DEVICE=$(sudo blkid -t TYPE=exfat | grep OPL | awk -F: '{print $1}' | sed 's/[0-9]*$//')
+DEVICE=$(psbbn_detect_opl_device)
 
 if [[ -z "$DEVICE" ]]; then
     echo "[X] Error: Unable to detect the PS2 drive" >> "${LOG_FILE}"

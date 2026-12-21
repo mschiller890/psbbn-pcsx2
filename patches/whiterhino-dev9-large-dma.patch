@@ -1,0 +1,131 @@
+From 62689bb940fa03ba3debdaa88f463f95962eb2e1 Mon Sep 17 00:00:00 2001
+From: mschiller890 <mschiller890@gmail.com>
+Date: Mon, 21 Dec 2026 09:57:35 +0100
+Subject: [PATCH] DEV9: complete large DMA8 transfers across FIFO chunks
+
+DEV9runFIFO() only moved one SPEED FIFO chunk (0x2000 bytes) per call.
+A DMA8 ATA transfer larger than the FIFO (for example a 0x7000-byte
+0x38-sector read) therefore never finished and never raised its DMA
+interrupt, stalling PSBBN/Linux disk I/O.
+
+Loop until the full DMA transfer completes or no further progress is
+made, and drop the invalid size <= SPD_DBUF_AVAIL_MAX * 512 assertions
+since DMA8 buffers can legitimately be larger than the FIFO.
+---
+ pcsx2/DEV9/DEV9.cpp | 77 ++++++++++++++++++++++++++++-----------------
+ 1 file changed, 48 insertions(+), 29 deletions(-)
+
+diff --git a/pcsx2/DEV9/DEV9.cpp b/pcsx2/DEV9/DEV9.cpp
+index 729ee5f..c858125 100644
+--- a/pcsx2/DEV9/DEV9.cpp
++++ b/pcsx2/DEV9/DEV9.cpp
+@@ -393,42 +393,63 @@ void DEV9runFIFO()
+ 	const bool hddRead = dev9.if_ctrl & SPD_IF_READ; // HDD writes to FIFO
+ 
+ 	const bool iopXfer = (dev9.dma_iop_ptr != nullptr) && (dev9.xfr_ctrl & SPD_XFR_DMAEN);
+-	const bool hddXfer = dev9.ata->dmaReady && (dev9.if_ctrl & SPD_IF_ATA_DMAEN);
+ 
+-	// Order operations based on iopWrite to ensure DMA has data/space to work with.
+-	if (iopWrite)
++	// A DMA8 transfer can be larger than the SPEED FIFO (for example, a
++	// 56-sector ATA read is 0x7000 bytes while the FIFO holds 0x2000 bytes).
++	// Keep moving data between the IOP, FIFO, and HDD until no progress is
++	// made or the whole DMA transfer has completed.
++	for (;;)
+ 	{
+-		// Perform DMA from IOP.
+-		if (iopXfer)
+-			IOPWriteFIFO();
+-
+-		// Drain the FIFO
+-		if (hddXfer && !hddRead)
+-		{
+-			HDDReadFIFO();
+-		}
+-	}
+-	else
+-	{
+-		// Ensure FIFO has data.
+-		if (hddXfer && hddRead)
++		const bool hddXfer = dev9.ata->dmaReady && (dev9.if_ctrl & SPD_IF_ATA_DMAEN);
++		const int prevFifoRead = dev9.fifo_bytes_read;
++		const int prevFifoWrite = dev9.fifo_bytes_write;
++		const int prevIopTransfered = dev9.dma_iop_transfered;
++		const bool hadIopPtr = dev9.dma_iop_ptr != nullptr;
++
++		// Order operations based on iopWrite to ensure DMA has data/space to work with.
++		if (iopWrite)
+ 		{
+-			HDDWriteFIFO();
+-		}
++			// Perform DMA from IOP.
++			if (iopXfer)
++				IOPWriteFIFO();
+ 
+-		if (iopXfer)
++			// Drain the FIFO
++			if (hddXfer && !hddRead)
++			{
++				HDDReadFIFO();
++			}
++		}
++		else
+ 		{
+-			// Perform DMA to IOP.
+-			IOPReadFIFO();
+-
+-			// Refill FIFO after DMA.
+-			// Need to recheck dmaReady incase prior
+-			// HDDWriteFIFO competed the transfer from HDD
+-			if (hddXfer && hddRead && dev9.ata->dmaReady)
++			// Ensure FIFO has data.
++			if (hddXfer && hddRead)
+ 			{
+ 				HDDWriteFIFO();
+ 			}
++
++			if (iopXfer)
++			{
++				// Perform DMA to IOP.
++				IOPReadFIFO();
++
++				// Refill FIFO after DMA.
++				// Need to recheck dmaReady incase prior
++				// HDDWriteFIFO competed the transfer from HDD
++				if (hddXfer && hddRead && dev9.ata->dmaReady)
++				{
++					HDDWriteFIFO();
++				}
++			}
+ 		}
++
++		const bool progressed = (dev9.fifo_bytes_read != prevFifoRead) ||
++								(dev9.fifo_bytes_write != prevFifoWrite) ||
++								(dev9.dma_iop_transfered != prevIopTransfered);
++		const bool iopDone = !hadIopPtr || (dev9.dma_iop_ptr == nullptr) ||
++							 (dev9.dma_iop_transfered >= dev9.dma_iop_size);
++
++		if (!progressed || iopDone)
++			break;
+ 	}
+ 
+ 	FIFOIntr();
+@@ -1081,7 +1102,6 @@ void DEV9readDMA8Mem(u32* pMem, int size)
+ 	{
+ 		if (!(dev9.xfr_ctrl & SPD_XFR_WRITE))
+ 		{
+-			pxAssert(size <= SPD_DBUF_AVAIL_MAX * 512);
+ 			dev9.dma_iop_ptr = reinterpret_cast<u8*>(pMem);
+ 			dev9.dma_iop_size = size;
+ 			dev9.dma_iop_transfered = 0;
+@@ -1111,7 +1131,6 @@ void DEV9writeDMA8Mem(u32* pMem, int size)
+ 	{
+ 		if (dev9.xfr_ctrl & SPD_XFR_WRITE)
+ 		{
+-			pxAssert(size <= SPD_DBUF_AVAIL_MAX * 512);
+ 			dev9.dma_iop_ptr = reinterpret_cast<u8*>(pMem);
+ 			dev9.dma_iop_size = size;
+ 			dev9.dma_iop_transfered = 0;
+-- 
+2.55.0
+

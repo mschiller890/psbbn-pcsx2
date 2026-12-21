@@ -48,6 +48,7 @@ TOOLKIT_PATH="$(pwd)"
 SCRIPTS_DIR="${TOOLKIT_PATH}/scripts"
 ASSETS_DIR="${SCRIPTS_DIR}/assets"
 HELPER_DIR="${SCRIPTS_DIR}/helper"
+. "${HELPER_DIR}/device.sh"
 STORAGE_DIR="${SCRIPTS_DIR}/storage"
 LANG_DIR="${ASSETS_DIR}/lang"
 OPL="${SCRIPTS_DIR}/OPL"
@@ -88,24 +89,44 @@ if [ -f "$LOG_FILE" ]; then
     fi
 fi
 
-# Initialize variable
+# Initialize variables
 wsl=false
+pcsx2_mode=false
+pcsx2_image=""
 
-# Check if first argument is -wsl and at least 2 more arguments follow
-if [[ "$1" == "-wsl" ]]; then
-    wsl=true
-    shift  # remove -wsl from args
-
-    for arg in "$@"; do
-        [[ -z "$arg" ]] && continue
-
-        if [[ "$arg" == /* ]]; then
+# Parse options and optional positional arguments:
+#   -wsl                 WSL compatibility mode
+#   -pcsx2 [image]       attach/create a PCSX2 raw HDD image and configure PCSX2
+#   /path/to/log         copy the log there on exit
+#   <serial>             select the PS2 drive by serial number
+args=("$@")
+i=0
+while [[ $i -lt ${#args[@]} ]]; do
+    arg="${args[$i]}"
+    case "$arg" in
+        -wsl)
+            wsl=true
+            ;;
+        -pcsx2)
+            pcsx2_mode=true
+            if [[ $((i + 1)) -lt ${#args[@]} && -n "${args[$((i + 1))]}" && "${args[$((i + 1))]}" != -* ]]; then
+                pcsx2_image="${args[$((i + 1))]}"
+                i=$((i + 1))
+            fi
+            ;;
+        "")
+            ;;
+        /*)
             path_arg="${arg%/}"
-        elif [[ -z "$serialnumber" ]]; then
-            serialnumber="$arg"
-        fi
-    done
-fi
+            ;;
+        *)
+            if [[ -z "$serialnumber" ]]; then
+                serialnumber="$arg"
+            fi
+            ;;
+    esac
+    i=$((i + 1))
+done
 
 # Get system locale if $SYS_LANG is not already set
 if [[ -z "$SYS_LANG" ]]; then
@@ -364,20 +385,174 @@ error_msg() {
   exit 1
 }
 
+pcsx2_config_dir() {
+    printf '%s\n' "${XDG_CONFIG_HOME:-$HOME/.config}/PCSX2"
+}
+
+pcsx2_default_image() {
+    printf '%s/DEV9hdd.raw\n' "$(pcsx2_config_dir)"
+}
+
+pcsx2_cleanup() {
+    if [[ "${pcsx2_loop_attached:-0}" == "1" && -n "${pcsx2_loopdev:-}" ]]; then
+        sudo losetup -d "$pcsx2_loopdev" >/dev/null 2>&1 || true
+        pcsx2_loop_attached=0
+    fi
+}
+
+pcsx2_write_ini() {
+    local ini="$1" image="$2"
+    python3 - "$ini" "$image" <<'PY'
+import os
+import re
+import sys
+
+ini, image = sys.argv[1], sys.argv[2]
+os.makedirs(os.path.dirname(ini), exist_ok=True)
+try:
+    with open(ini, "r", encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    mode = os.stat(ini).st_mode & 0o777
+except FileNotFoundError:
+    lines = []
+    mode = 0o644
+
+sec_re = re.compile(r"^\s*\[([^\]]+)\]\s*$")
+start = None
+end = len(lines)
+for idx, line in enumerate(lines):
+    m = sec_re.match(line)
+    if not m:
+        continue
+    if start is None:
+        if m.group(1).strip() == "DEV9/Hdd":
+            start = idx
+    else:
+        end = idx
+        break
+
+if start is None:
+    while lines and lines[-1].strip() == "":
+        lines.pop()
+    if lines:
+        lines.append("")
+    lines.extend(["[DEV9/Hdd]", "HddEnable = true", "HddFile = " + image])
+else:
+    found_auto = False
+    found_file = False
+    for idx in range(start + 1, end):
+        if re.match(r"^\s*HddEnable\s*=", lines[idx]):
+            lines[idx] = "HddEnable = true"
+            found_auto = True
+        elif re.match(r"^\s*HddFile\s*=", lines[idx]):
+            lines[idx] = "HddFile = " + image
+            found_file = True
+    missing = []
+    if not found_auto:
+        missing.append("HddEnable = true")
+    if not found_file:
+        missing.append("HddFile = " + image)
+    if missing:
+        pos = end
+        while pos > start + 1 and lines[pos - 1].strip() == "":
+            pos -= 1
+        lines[pos:pos] = missing
+
+tmp = ini + ".psbbn.tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    f.write("\n".join(lines) + "\n")
+os.chmod(tmp, mode)
+os.replace(tmp, ini)
+PY
+}
+
+pcsx2_setup() {
+    local image cfg_dir image_dir existing raw_size ini tries=0
+
+    image="${pcsx2_image:-$(pcsx2_default_image)}"
+    case "$image" in
+        "~") image="$HOME" ;;
+        "~/"*) image="$HOME/${image#\~/}" ;;
+    esac
+    if [[ "$image" != /* ]]; then
+        image="$PWD/$image"
+    fi
+
+    cfg_dir="$(pcsx2_config_dir)"
+    image_dir=$(dirname "$image")
+    if ! mkdir -p "$image_dir"; then
+        echo "[X] Error: Failed to create $image_dir." >> "${LOG_FILE}"
+        error_msg "${UI_TEXT[ERROR_CREATE]} $image_dir"
+    fi
+    image="$(cd "$image_dir" && pwd)/$(basename "$image")"
+
+    echo "PCSX2 mode: using HDD image $image" >> "${LOG_FILE}"
+    sudo modprobe loop >/dev/null 2>&1 || true
+
+    if [[ ! -e "$image" ]]; then
+        echo "Creating sparse 32 GiB PCSX2 HDD image at $image..." >> "${LOG_FILE}"
+        if ! truncate -s 32G "$image"; then
+            echo "[X] Error: Failed to create $image." >> "${LOG_FILE}"
+            error_msg "${UI_TEXT[ERROR_CREATE]} $image"
+        fi
+    fi
+
+    raw_size=$(stat -c%s "$image" 2>/dev/null || stat -f%z "$image")
+    if (( raw_size < 34359738368 )); then
+        echo "[X] Error: PCSX2 HDD image is smaller than 32 GiB: $image" >> "${LOG_FILE}"
+        error_msg "Error" "PCSX2 HDD image must be at least 32 GiB: $image"
+    fi
+    pcsx2_image_path="$image"
+
+    existing=$(sudo losetup -j "$image" 2>/dev/null | awk -F: 'NR == 1 {print $1}')
+    if [[ -n "$existing" ]]; then
+        pcsx2_loopdev="$existing"
+        pcsx2_loop_attached=0
+        sudo partprobe "$pcsx2_loopdev" >/dev/null 2>&1 || true
+    else
+        if ! pcsx2_loopdev=$(sudo losetup --find --show --partscan "$image" 2>>"${LOG_FILE}"); then
+            echo "[X] Error: Failed to attach $image to a loop device." >> "${LOG_FILE}"
+            error_msg "Error" "Failed to attach the PCSX2 HDD image. Is loop device support available?"
+        fi
+        pcsx2_loop_attached=1
+        sudo partprobe "$pcsx2_loopdev" >/dev/null 2>&1 || true
+    fi
+
+    while [[ ! -b "$(psbbn_partition_node "$pcsx2_loopdev" 3)" && $tries -lt 10 ]]; do
+        sleep 0.2
+        sudo partprobe "$pcsx2_loopdev" >/dev/null 2>&1 || true
+        tries=$((tries + 1))
+    done
+
+    export PSBBN_DEVICE="$pcsx2_loopdev"
+    export PSBBN_PCSX2=1
+
+    ini="${cfg_dir}/inis/PCSX2.ini"
+    echo "Updating PCSX2 HDD configuration in $ini" >> "${LOG_FILE}"
+    if ! pcsx2_write_ini "$ini" "$image" >> "${LOG_FILE}" 2>&1; then
+        echo "[X] Error: Failed to update $ini." >> "${LOG_FILE}"
+        error_msg "Error" "Failed to update PCSX2 configuration: $ini"
+    fi
+    echo "Attached $image as $PSBBN_DEVICE" >> "${LOG_FILE}"
+    pcsx2_mode=true
+}
+
 copy_log() {
+    pcsx2_cleanup
     if [[ -n "$path_arg" ]]; then
         cp "${LOG_FILE}" "$path_arg" > /dev/null 2>&1
     fi
 }
 
 git_update() {
-    # Check if the current directory is a Git repository
+    # Source archives downloaded from GitHub are not Git repositories. Keep
+    # them usable; there is simply no automatic update to fetch.
     if ! git rev-parse --is-inside-work-tree > /dev/null 2>&1; then
-        echo "[X] Error: This script cannot continue due to an unsupported installation." >> "${LOG_FILE}"
-        error_msg "${UI_TEXT[ERROR_UNSUPPORTED_1]}" "${UI_TEXT[ERROR_UNSUPPORTED_2]}" "${UI_TEXT[ERROR_UNSUPPORTED_3]}" "${UI_TEXT[INSTALL_URL]}"
-    else
-        # Fetch updates from the remote
-        git fetch >> "${LOG_FILE}" 2>&1
+        echo "Not a Git repository; skipping automatic update." >> "${LOG_FILE}"
+        return 0
+    fi
+    # Fetch updates from the remote
+    git fetch >> "${LOG_FILE}" 2>&1
 
         # Check the current status of the repository
         LOCAL=$(git rev-parse @)
@@ -437,7 +612,6 @@ git_update() {
                 fi
             fi
         fi
-    fi
 }
 
 check_required_files() {
@@ -711,16 +885,18 @@ UNMOUNT_ALL() {
 }
 
 MOUNT_OPL() {
+    local opl_part
+    opl_part=$(psbbn_partition_node "$DEVICE" 3)
     mkdir -p "${OPL}" 2>>"${LOG_FILE}" || {
         echo "[X] Error: Failed to create ${OPL}." >> "${LOG_FILE}"
         error_msg "${UI_TEXT[ERROR_CREATE]} ${OPL}."
         }
 
-    sudo mount -o uid=$UID,gid=$(id -g) ${DEVICE}3 "${OPL}" >> "${LOG_FILE}" 2>&1
+    sudo mount -o uid=$UID,gid=$(id -g) "$opl_part" "${OPL}" >> "${LOG_FILE}" 2>&1
 
     # Handle possibility host system's `mount` is using Fuse
     if [ $? -ne 0 ] && hash mount.exfat-fuse; then
-        sudo mount.exfat-fuse -o uid=$UID,gid=$(id -g) ${DEVICE}3 "${OPL}" >> "${LOG_FILE}" 2>&1
+        sudo mount.exfat-fuse -o uid=$UID,gid=$(id -g) "$opl_part" "${OPL}" >> "${LOG_FILE}" 2>&1
     fi
 }
 
@@ -809,6 +985,14 @@ option_six() {
     "${SCRIPTS_DIR}/Extras.sh" "$LANG_FILE" "$path_arg"
 }
 
+option_seven() {
+    PSBBN_PCSX2_IMAGE="$pcsx2_image_path" "${SCRIPTS_DIR}/pcsx2-boot.sh"
+}
+
+option_eight() {
+    PSBBN_PCSX2_IMAGE="$pcsx2_image_path" "${SCRIPTS_DIR}/pcsx2-boot.sh" --psbbn
+}
+
 SPLASH() {
     clear
     cat << "EOF"
@@ -830,12 +1014,19 @@ display_menu() {
     SPLASH
     center_text "${UI_TEXT[CREDIT]}"
     printf "\n\n\n\n"
+    if [[ "$pcsx2_mode" == "true" ]]; then
+        printf "  PCSX2 HDD image: %s\n  HOSDMenu runs in stock PCSX2 2.8.2 (option 7).\n  PSBBN requires WhiteRhino with EnableEE = false (option 8).\n\n" "$pcsx2_image_path"
+    fi
     printf "%*s%s\n\n" "$padding" "1) " "${UI_TEXT[MAIN_MENU_OPTION_1]}"
     printf "%*s%s\n\n" "$padding" "2) " "${UI_TEXT[MAIN_MENU_OPTION_2]}"
     printf "%*s%s\n\n" "$padding" "3) " "${UI_TEXT[MAIN_MENU_OPTION_3]}"
     printf "%*s%s\n\n" "$padding" "4) " "${UI_TEXT[MAIN_MENU_OPTION_4]}"
     printf "%*s%s\n\n" "$padding" "5) " "${UI_TEXT[MAIN_MENU_OPTION_5]}"
     printf "%*s%s\n\n" "$padding" "6) " "${UI_TEXT[MAIN_MENU_OPTION_6]}"
+    if [[ "$pcsx2_mode" == "true" ]]; then
+        printf "%*s%s\n\n" "$padding" "7) " "Boot HOSDMenu in PCSX2 (direct ELF)"
+        printf "%*s%s\n\n" "$padding" "8) " "Boot PSBBN in WhiteRhino (direct ELF)"
+    fi
     printf "%*s%s\n\n" "$padding" "q) " "${UI_TEXT[MENU_QUIT]}"
     printf "%*s%s " "$((padding - 3))" "" "${UI_TEXT[MENU_PROMPT]}"
 }
@@ -912,7 +1103,11 @@ fi
 
 activate_python
 
-DEVICE=$(sudo blkid -t TYPE=exfat | grep OPL | awk -F: '{print $1}' | sed 's/[0-9]*$//')
+if [[ "$pcsx2_mode" == "true" ]]; then
+    pcsx2_setup
+fi
+
+DEVICE="${PSBBN_DEVICE:-$(psbbn_detect_opl_device)}"
 
 if [[ -z "$DEVICE" ]]; then
     UPDATE="NO"
@@ -1041,6 +1236,30 @@ while true; do
             4) option_four; display_menu ;;
             5) option_five; display_menu ;;
             6) option_six; display_menu ;;
+            7)
+               if [[ "$pcsx2_mode" == "true" ]]; then
+                   clear
+                   option_seven
+                   clear
+                   display_menu
+               else
+                   printf "%*s%s " "$((padding - 3))" "" "${UI_TEXT[MENU_INVALID]}"
+                   sleep 2
+                   display_menu
+               fi
+               ;;
+            8)
+               if [[ "$pcsx2_mode" == "true" ]]; then
+                   clear
+                   option_eight
+                   clear
+                   display_menu
+               else
+                   printf "%*s%s " "$((padding - 3))" "" "${UI_TEXT[MENU_INVALID]}"
+                   sleep 2
+                   display_menu
+               fi
+               ;;
             q|Q) clear; break ;;
             *) printf "%*s%s " "$((padding - 3))" "" "${UI_TEXT[MENU_INVALID]}"
                sleep 2

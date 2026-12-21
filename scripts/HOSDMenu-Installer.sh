@@ -34,6 +34,7 @@ TOOLKIT_PATH="$(pwd)"
 SCRIPTS_DIR="${TOOLKIT_PATH}/scripts"
 ASSETS_DIR="${SCRIPTS_DIR}/assets"
 HELPER_DIR="${SCRIPTS_DIR}/helper"
+. "${HELPER_DIR}/device.sh"
 LANG_DIR="${ASSETS_DIR}/lang"
 STORAGE_DIR="${SCRIPTS_DIR}/storage"
 # macOS writes AppleDouble files when this path is under /var. /tmp does not.
@@ -312,23 +313,25 @@ UNMOUNT_OPL() {
 }
 
 MOUNT_OPL() {
+    local opl_part
+    opl_part=$(psbbn_partition_node "$DEVICE" 3)
     echo "Mounting OPL partition." >> "${LOG_FILE}"
     mkdir -p "${OPL}" 2>>"${LOG_FILE}" || {
         echo "[X] Error: Failed to create ${OPL}." >> "${LOG_FILE}" 2>&1
         error_msg "${UI_TEXT[ERROR_CREATE]} ${OPL}"
     }
 
-    sudo mount -o uid=$UID,gid=$(id -g) ${DEVICE}3 "${OPL}" >> "${LOG_FILE}" 2>&1
+    sudo mount -o uid=$UID,gid=$(id -g) "$opl_part" "${OPL}" >> "${LOG_FILE}" 2>&1
 
     # Handle possibility host system's `mount` is using Fuse
     if [ $? -ne 0 ] && hash mount.exfat-fuse; then
         echo "Attempting to use exfat.fuse..." >> "${LOG_FILE}"
-        sudo mount.exfat-fuse -o uid=$UID,gid=$(id -g) ${DEVICE}3 "${OPL}" >> "${LOG_FILE}" 2>&1
+        sudo mount.exfat-fuse -o uid=$UID,gid=$(id -g) "$opl_part" "${OPL}" >> "${LOG_FILE}" 2>&1
     fi
 
     if [ $? -ne 0 ]; then
-        echo "[X] Error: Failed to mount ${DEVICE}3" >> "${LOG_FILE}"
-        error_msg "${UI_TEXT[ERROR_MOUNT_2]} ${DEVICE}3"
+        echo "[X] Error: Failed to mount $opl_part" >> "${LOG_FILE}"
+        error_msg "${UI_TEXT[ERROR_MOUNT_2]} $opl_part"
     fi
 }
 
@@ -362,6 +365,31 @@ hdd_osd_files_present() {
     return 0  # true
 }
 
+prepare_pcsx2_osdsys() {
+    # PCSX2's MagicGate emulation expects a KELF whose bit table is already
+    # decrypted. Derive that variant from the original Sony file at install
+    # time instead of shipping a modified copy of it.
+    python3 - "${ASSETS_DIR}/dep/OSDSYS_A.XLF" "${ASSETS_DIR}/dep/OSDSYS_A.XLF.pcsx2" <<'PY'
+import sys
+
+src, dst = sys.argv[1], sys.argv[2]
+with open(src, "rb") as f:
+    data = bytearray(f.read())
+
+if len(data) < 0x70:
+    sys.exit("OSDSYS_A.XLF is too small to be a KELF file")
+
+data[0x28:0x70] = bytes.fromhex(
+    "0000000000000000000000000000000000000000000000000000000000000000"
+    "80000000020000001ee00a00000000005a307594c71937540800000002000000"
+    "003beb0b63b32769"
+)
+
+with open(dst, "wb") as f:
+    f.write(data)
+PY
+}
+
 download_files() {
 # Check for HDD-OSD files
     if hdd_osd_files_present; then
@@ -391,6 +419,15 @@ download_files() {
             echo "[✓] Files successfully extracted." >> "${LOG_FILE}"
         else
             echo "[X] Error: One or more files are missing after extraction." >> "${LOG_FILE}"
+            error_msg "${UI_TEXT[ERROR_EXTRACTION]}"
+        fi
+    fi
+
+    if [[ "${PSBBN_PCSX2:-0}" == "1" ]]; then
+        if prepare_pcsx2_osdsys >> "${LOG_FILE}" 2>&1; then
+            echo "PCSX2 mode: prepared decrypted-bit-table OSDSYS_A.XLF." >> "${LOG_FILE}"
+        else
+            echo "[X] Error: Failed to prepare PCSX2 OSDSYS_A.XLF." >> "${LOG_FILE}"
             error_msg "${UI_TEXT[ERROR_EXTRACTION]}"
         fi
     fi
@@ -449,7 +486,16 @@ if ! sudo rm -rf "${STORAGE_DIR}"; then
 fi
 
 # Choose the PS2 storage device
-if [[ -n "$serialnumber" ]]; then
+if [[ -n "${PSBBN_DEVICE:-}" ]]; then
+    if ! lsblk -dp -n -o NAME | grep -qx "$PSBBN_DEVICE"; then
+        echo "[X] Error: PSBBN_DEVICE '$PSBBN_DEVICE' is not a whole block device." >> "${LOG_FILE}"
+        error_msg "${UI_TEXT[ERROR_DETECT_DRIVE_1]} $PSBBN_DEVICE"
+    fi
+    DEVICE="$PSBBN_DEVICE"
+    drive_model=$(lsblk -ndo VENDOR,MODEL,SIZE,SERIAL "$DEVICE" | xargs)
+    echo "Using device from PSBBN_DEVICE: $DEVICE" >> "${LOG_FILE}"
+fi
+if [[ -z "$DEVICE" && -n "$serialnumber" ]]; then
     DEVICE=$(lsblk -p -o NAME,SERIAL | awk -v sn="$serialnumber" '$2 == sn {print $1; exit}')
     drive_model=$(lsblk -ndo VENDOR,MODEL,SIZE,SERIAL "$DEVICE" | xargs)
 fi
@@ -699,7 +745,17 @@ cp "${ASSETS_DIR}/osdmenu/hosdmenu.elf" "${STORAGE_DIR}/__system/osdmenu/" 2>> "
     echo "[X] Error: Failed to copy hosdmenu.elf." 2>> "${LOG_FILE}"
     error_msg "${UI_TEXT[ERROR_COPY]} hosdmenu.elf."
 }
-cp "${ASSETS_DIR}/dep"/{OSDSYS_A.XLF,FNTOSD,ICOIMAGE,JISUCS,SKBIMAGE,SNDIMAGE,TEXIMAGE} "${STORAGE_DIR}/__system/osd100/" 2>> "${LOG_FILE}" || {
+if [[ "${PSBBN_PCSX2:-0}" == "1" ]]; then
+    echo "PCSX2 mode: installing decrypted-bit-table OSDSYS_A.XLF for HOSDMenu." >> "${LOG_FILE}"
+    OSDSYS_FILE="${ASSETS_DIR}/dep/OSDSYS_A.XLF.pcsx2"
+else
+    OSDSYS_FILE="${ASSETS_DIR}/dep/OSDSYS_A.XLF"
+fi
+cp "${OSDSYS_FILE}" "${STORAGE_DIR}/__system/osd100/OSDSYS_A.XLF" 2>> "${LOG_FILE}" || {
+    echo "[X] Error: Failed to copy OSDSYS_A.XLF." >> "${LOG_FILE}"
+    error_msg "${UI_TEXT[ERROR_COPY]} OSDSYS_A.XLF."
+}
+cp "${ASSETS_DIR}/dep"/{FNTOSD,ICOIMAGE,JISUCS,SKBIMAGE,SNDIMAGE,TEXIMAGE} "${STORAGE_DIR}/__system/osd100/" 2>> "${LOG_FILE}" || {
     echo "[X] Error: Failed to copy HDD-OSD." 2>> "${LOG_FILE}"
     error_msg "${UI_TEXT[ERROR_COPY]} HDD-OSD."
 }
@@ -795,14 +851,11 @@ apajail_magic_number
 {
     echo -e ",${APA_MiB}MiB,17\n,32MiB,17\n,,07" | sudo sfdisk ${DEVICE}
     sudo partprobe ${DEVICE}
-    if [ "$(echo ${DEVICE} | grep -o /dev/loop)" = "/dev/loop" ]; then
-	    sudo mke2fs -t ext2 -L "RECOVERY" ${DEVICE}p2
-	    sudo "${MKFS_EXFAT}" -c 32K -L "OPL" ${DEVICE}p3
-	else
-		sleep 4
-		sudo mke2fs -t ext2 -L "RECOVERY" ${DEVICE}2
-		sudo "${MKFS_EXFAT}" -c 32K -L "OPL" ${DEVICE}3
-    fi
+    sleep 4
+    RECOVERY_PART=$(psbbn_partition_node "${DEVICE}" 2)
+    OPL_PART=$(psbbn_partition_node "${DEVICE}" 3)
+    sudo mke2fs -t ext2 -L "RECOVERY" "$RECOVERY_PART"
+    sudo "${MKFS_EXFAT}" -c 32K -L "OPL" "$OPL_PART"
 } >> "${LOG_FILE}" 2>&1
 
 PARTITION_NUMBER=3
@@ -812,11 +865,7 @@ if [ ! -d "${STORAGE_DIR}/recovery" ]; then
 	sudo mkdir -p "${STORAGE_DIR}/recovery" 2>> "${LOG_FILE}"
 fi
 
-if [ "$(echo ${DEVICE} | grep -o /dev/loop)" = "/dev/loop" ]; then
-	sudo mount ${DEVICE}p2 "${STORAGE_DIR}/recovery" 2>> "${LOG_FILE}"
-else
-    sudo mount ${DEVICE}2 "${STORAGE_DIR}/recovery" 2>> "${LOG_FILE}"
-fi
+sudo mount "$RECOVERY_PART" "${STORAGE_DIR}/recovery" 2>> "${LOG_FILE}"
 
 sudo dd if=${DEVICE} bs=128M count=1 status=noxfer 2>> "${LOG_FILE}" | xz -z > /tmp/apa_index.xz 2>> "${LOG_FILE}"
 sudo cp /tmp/apa_index.xz "${STORAGE_DIR}/recovery" 2>> "${LOG_FILE}"

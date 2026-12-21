@@ -45,6 +45,7 @@ SCRIPTS_DIR="${TOOLKIT_PATH}/scripts"
 . "${SCRIPTS_DIR}/platform/load.sh"
 ASSETS_DIR="${SCRIPTS_DIR}/assets"
 HELPER_DIR="${SCRIPTS_DIR}/helper"
+. "${HELPER_DIR}/device.sh"
 LANG_DIR="${ASSETS_DIR}/lang"
 STORAGE_DIR="${SCRIPTS_DIR}/storage"
 # macOS writes AppleDouble files when this path is under /var. /tmp does not.
@@ -758,23 +759,25 @@ UNMOUNT_OPL() {
 }
 
 MOUNT_OPL() {
+    local opl_part
+    opl_part=$(psbbn_partition_node "$DEVICE" 3)
     echo "Mounting OPL partition." >> "${LOG_FILE}"
     mkdir -p "${OPL}" 2>>"${LOG_FILE}" || {
         echo "[X] Error: Failed to create ${OPL}." >> "${LOG_FILE}"
         error_msg "${UI_TEXT[ERROR_CREATE]} ${OPL}"
     }
 
-    sudo mount -o uid=$UID,gid=$(id -g) ${DEVICE}3 "${OPL}" >> "${LOG_FILE}" 2>&1
+    sudo mount -o uid=$UID,gid=$(id -g) "$opl_part" "${OPL}" >> "${LOG_FILE}" 2>&1
 
     # Handle possibility host system's `mount` is using Fuse
     if [ $? -ne 0 ] && hash mount.exfat-fuse; then
         echo "Attempting to use exfat.fuse..." >> "${LOG_FILE}"
-        sudo mount.exfat-fuse -o uid=$UID,gid=$(id -g) ${DEVICE}3 "${OPL}" >> "${LOG_FILE}" 2>&1
+        sudo mount.exfat-fuse -o uid=$UID,gid=$(id -g) "$opl_part" "${OPL}" >> "${LOG_FILE}" 2>&1
     fi
 
     if [ $? -ne 0 ]; then
-        echo "[X] Error: Failed to mount ${DEVICE}3" >> "${LOG_FILE}"
-        error_msg "${UI_TEXT[ERROR_MOUNT_2]} ${DEVICE}3"
+        echo "[X] Error: Failed to mount $opl_part" >> "${LOG_FILE}"
+        error_msg "${UI_TEXT[ERROR_MOUNT_2]} $opl_part"
     fi
 }
 
@@ -850,7 +853,16 @@ trap exit_script EXIT
 if [ "$MODE" = "install" ]; then
     INSTALL_SPLASH
     # Choose the PS2 storage device
-    if [[ -n "$serialnumber" ]]; then
+    if [[ -n "${PSBBN_DEVICE:-}" ]]; then
+        if ! lsblk -dp -n -o NAME | grep -qx "$PSBBN_DEVICE"; then
+            echo "[X] Error: PSBBN_DEVICE '$PSBBN_DEVICE' is not a whole block device." >> "${LOG_FILE}"
+            error_msg "${UI_TEXT[ERROR_DETECT_DRIVE_1]} $PSBBN_DEVICE"
+        fi
+        DEVICE="$PSBBN_DEVICE"
+        drive_model=$(lsblk -ndo VENDOR,MODEL,SIZE,SERIAL "$DEVICE" | xargs)
+        echo "Using device from PSBBN_DEVICE: $DEVICE" >> "${LOG_FILE}"
+    fi
+    if [[ -z "$DEVICE" && -n "$serialnumber" ]]; then
         DEVICE=$(lsblk -p -o NAME,SERIAL | awk -v sn="$serialnumber" '$2 == sn {print $1; exit}')
         drive_model=$(lsblk -ndo VENDOR,MODEL,SIZE,SERIAL "$DEVICE" | xargs)
     fi
@@ -970,7 +982,7 @@ else
 
     UPDATE_SPLASH
 
-    DEVICE=$(sudo blkid -t TYPE=exfat | grep OPL | awk -F: '{print $1}' | sed 's/[0-9]*$//')
+    DEVICE=$(psbbn_detect_opl_device)
 
     if [[ -z "$DEVICE" ]]; then
         echo "[X] Error: Unable to detect the PS2 drive." >> "${LOG_FILE}"
@@ -1724,14 +1736,11 @@ if [ "$MODE" = "install" ]; then
     {
         echo -e ",${APA_MiB}MiB,17\n,32MiB,17\n,,07" | sudo sfdisk ${DEVICE}
         sudo partprobe ${DEVICE}
-        if [ "$(echo ${DEVICE} | grep -o /dev/loop)" = "/dev/loop" ]; then
-	        sudo mke2fs -t ext2 -L "RECOVERY" ${DEVICE}p2
-	        sudo "${MKFS_EXFAT}" -c 32K -L "OPL" ${DEVICE}p3
-	    else
-		    sleep 4
-		    sudo mke2fs -t ext2 -L "RECOVERY" ${DEVICE}2
-		    sudo "${MKFS_EXFAT}" -c 32K -L "OPL" ${DEVICE}3
-        fi
+        sleep 4
+        RECOVERY_PART=$(psbbn_partition_node "${DEVICE}" 2)
+        OPL_PART=$(psbbn_partition_node "${DEVICE}" 3)
+        sudo mke2fs -t ext2 -L "RECOVERY" "$RECOVERY_PART"
+        sudo "${MKFS_EXFAT}" -c 32K -L "OPL" "$OPL_PART"
     } >> "${LOG_FILE}" 2>&1
 
     PARTITION_NUMBER=3
@@ -1741,11 +1750,7 @@ if [ "$MODE" = "install" ]; then
 	    sudo mkdir -p "${STORAGE_DIR}/recovery" 2>> "${LOG_FILE}"
     fi
 
-    if [ "$(echo ${DEVICE} | grep -o /dev/loop)" = "/dev/loop" ]; then
-	    sudo mount ${DEVICE}p2 "${STORAGE_DIR}/recovery" 2>> "${LOG_FILE}"
-	else
-        sudo mount ${DEVICE}2 "${STORAGE_DIR}/recovery" 2>> "${LOG_FILE}"
-    fi
+    sudo mount "$RECOVERY_PART" "${STORAGE_DIR}/recovery" 2>> "${LOG_FILE}"
 
     sudo dd if=${DEVICE} bs=128M count=1 status=noxfer 2>> "${LOG_FILE}" | xz -z > /tmp/apa_index.xz 2>> "${LOG_FILE}"
     sudo cp /tmp/apa_index.xz "${STORAGE_DIR}/recovery" 2>> "${LOG_FILE}"
