@@ -1,0 +1,40 @@
+name: Bug report
+description: Report a problem with PSBBN on PCSX2 / WhiteRhino
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue. Please include enough detail to reproduce it.
+        For general PSBBN Definitive Project issues unrelated to PCSX2, report them upstream at https://github.com/CosmicScale/PSBBN-Definitive-Project/issues.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Describe the problem and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run ./PSBBN-Definitive-Patch.sh -pcsx2
+        2. Select ...
+        3. See error
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Distro/version, CPU architecture, PCSX2/WhiteRhino build, and whether you applied patches/whiterhino-dev9-large-dma.patch.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and screenshots
+      description: Paste relevant output or attach logs (for example PCSX2 log, logs/*.log, or emulator console output).
+    validations:
+      required: false
